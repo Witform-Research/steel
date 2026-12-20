@@ -1,0 +1,4 @@
+fn#0 add(i32, i32) -> i32
+fn#1 main() -> i32
+locals: [i32, i32, i32]
+expressions: [i32, i32, i32, function#0, i32, i32, i32, function#0, i32, i32, i32]

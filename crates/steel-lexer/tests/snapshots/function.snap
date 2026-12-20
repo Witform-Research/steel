@@ -1,0 +1,14 @@
+Fn `fn`
+Identifier `main`
+LParen `(`
+RParen `)`
+Arrow `->`
+Identifier `i32`
+LBrace `{`
+Integer `1`
+Plus `+`
+Integer `2`
+Star `*`
+Integer `3`
+RBrace `}`
+Eof ``

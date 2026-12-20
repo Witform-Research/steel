@@ -1,0 +1,32 @@
+struct Point { x: i32, y: i32 }
+struct Pair { first: Point, second: Point }
+
+fn make_point(x: i32, y: i32) -> Point { Point { x: x, y: y } }
+fn move_point(p: &mut Point, dx: i32) {
+    p.x = p.x + dx;
+    (*p).y = p.y + 1;
+}
+fn copy_point(mut p: Point) -> Point {
+    p.x = p.x + 1;
+    p
+}
+fn chain(n: i32) -> Point {
+    if n == 0 { Point { x: 0, y: 0 } } else {
+        let previous = chain(n - 1);
+        Point { x: previous.x + 1, y: previous.y + 1 }
+    }
+}
+fn increment(p: &mut i32) { *p = *p + 1; }
+fn read(p: &i32) -> i32 { *p }
+fn main() -> i32 {
+    let mut p = make_point(10, 20);
+    move_point(&mut p, 5);
+    let q = copy_point(p);
+    let pair = Pair { first: p, second: q };
+    let mut x = 2;
+    increment(&mut x);
+    let y = 4;
+    let mut r = &x;
+    r = &y;
+    pair.first.x + pair.second.y + chain(3).x - 3 + read(r) - 4
+}

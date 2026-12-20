@@ -1,0 +1,13 @@
+def#0 @id params=[LocalId(0)] body=[HirId(0)] tail=Some(ExprId(3))
+def#1 @main params=[] body=[] tail=Some(ExprId(8))
+local#0 x
+local#1 y
+expr#0 Local(LocalId(0))
+expr#1 Integer(1)
+expr#2 Binary { operator: Add, left: ExprId(0), right: ExprId(1) }
+expr#3 Local(LocalId(1))
+expr#4 Function(DefId(0))
+expr#5 Function(DefId(0))
+expr#6 Integer(40)
+expr#7 Call { callee: ExprId(5), arguments: [ExprId(6)] }
+expr#8 Call { callee: ExprId(4), arguments: [ExprId(7)] }

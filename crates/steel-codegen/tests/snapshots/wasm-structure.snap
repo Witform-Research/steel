@@ -1,0 +1,5 @@
+memory pages=16 memory64=false
+export bump Func
+export main Func
+export _start Func
+export memory Memory

@@ -1,0 +1,52 @@
+Windows x86-64, Intel Core i5-12450HX, logical CPU 2 (affinity mask 4).
+Medians of nine batches, ns/call. See ../performance.md.
+Steel -O3 --cpu=generic and Rust -Copt-level=3. Single control run.
+
+Round 1 simd
+generic win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+kernel       length       Steel-O2       Steel-O3        Rust-O3   ns/call
+sum               3           3.98           3.28           3.10
+sum              16          13.45           2.58           2.62
+sum             127          59.21           8.44          11.66
+sum            4096        1354.83         141.55         158.25
+sum           65536       21071.88        3725.05        3559.28
+sum            4096        1307.45         129.15         152.87   aligned
+sum           65536       21167.19        2710.45        2636.08   aligned
+dot               3           3.99           3.84           2.53
+dot              16          13.17           4.74           3.62
+dot             127          78.32          20.99          20.81
+dot            4096        2202.42         660.63         654.21
+dot           65536       35371.09       11844.53       11177.73
+dot            4096        2176.39         749.95         659.01   aligned
+dot           65536       35833.98       12428.71       11087.50   aligned
+positive          3           4.88           4.51           3.20
+positive         16          16.60           3.37           2.82
+positive        127         108.64          10.91          14.65
+positive       4096        3509.77         275.40         302.99
+positive      65536       77000.78        5280.37        5058.01
+positive       4096        3922.36         292.66         366.47   aligned
+positive      65536       58325.78        4011.13        4150.49   aligned
+
+Round 1 suite
+generic win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+loop            n     steel_ns      rust_ns   grouped_ns    prefix_ns   matched_ns
+cycle4          4         1.39         2.07         2.93         1.70         1.41
+cycle4         64         1.40         6.05         2.79         1.67         1.46
+cycle4       4096         1.42       270.00         2.77         1.67         1.42
+cycle4      65536         1.65      4061.08         2.77         1.66         1.39
+mixed           4         2.23         6.22         7.20         5.26         2.05
+mixed          64         2.58        62.60        24.32         6.32         2.10
+mixed        4096         2.53      3746.24        24.57         5.99         2.09
+mixed       65536         2.41     64839.84        20.86         5.62         2.66
+feedback        4         1.88         2.55         2.83         2.55         2.15
+feedback       64         2.39        27.15         4.75         3.26         2.49
+feedback     4096         2.64      3343.60         9.47         3.26         2.87
+feedback    65536         3.40     45368.75        11.78         4.34         3.63
+branch          4         2.42         5.15            -            -         2.40
+branch         64        33.41        46.46            -            -        32.02
+branch       4096      2114.72      2686.89            -            -      2686.33
+branch      65536     38432.81     42428.91            -            -     41410.55
+small          steel_ns      rust_ns
+add               1.250        1.140
+smaller           1.172        1.430
+score             1.173        1.382

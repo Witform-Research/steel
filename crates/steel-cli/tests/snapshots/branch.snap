@@ -1,0 +1,13 @@
+fn @main() -> i32 {
+bb0:
+  %v0: bool = const true
+  branch %v0, bb1, bb2
+bb1:
+  %v2: i32 = const 1
+  goto bb3(%v2)
+bb2:
+  %v3: i32 = const 2
+  goto bb3(%v3)
+bb3(%v1: i32):
+  return %v1
+}

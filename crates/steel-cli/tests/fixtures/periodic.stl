@@ -1,0 +1,60 @@
+fn mixed(seed: i32, n: usize) -> i32 {
+    let a = [3, seed, 12];
+    let b = [seed, 4, 11, seed - 1, 2];
+    let mut i: usize = 0;
+    let mut total = 19;
+    while i < n {
+        total = total - a[i % 3] * b[i % 5];
+        i = i + 1;
+    }
+    total
+}
+
+fn wide(seed: i64, n: usize) -> i64 {
+    let mut i: usize = 0;
+    let mut total: i64 = 0;
+    while i < n {
+        total = total + seed;
+        i = i + 1;
+    }
+    total
+}
+
+fn small(seed: u8, n: usize) -> u8 {
+    let mut total: u8 = 2;
+    let mut i: usize = 0;
+    while i < n {
+        total = total + seed;
+        i = i + 1;
+    }
+    total
+}
+
+fn feedback(seed: i32, n: usize) -> i32 {
+    let a = [seed, 42, seed - 1];
+    let mut x = seed;
+    let mut i: usize = 0;
+    while i < n {
+        x = 5 * x - a[i % 3];
+        i = i + 1;
+    }
+    x
+}
+
+fn feedback8(seed: u8, n: usize) -> u8 {
+    let mut x = seed;
+    let mut i: usize = 0;
+    while i < n {
+        x = x * 6 + seed;
+        i = i + 1;
+    }
+    x
+}
+
+fn main() -> i32 {
+    if wide(7, 1001) == 7007 && small(3, 270) == 44 && mixed(2, 1) == 13 && feedback(3, 8) == 267768 {
+        42
+    } else {
+        1
+    }
+}

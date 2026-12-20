@@ -1,0 +1,26 @@
+[package]
+name = "steel-cli"
+default-run = "stl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "stl"
+path = "src/main.rs"
+
+[dependencies]
+steel-verify = { path = "../steel-verify" }
+steel-ast = { workspace = true }
+steel-codegen = { workspace = true }
+steel-hir = { workspace = true }
+steel-mir = { workspace = true }
+steel-parser = { path = "../steel-parser" }
+steel-span = { workspace = true }
+steel-types = { workspace = true }
+
+[dev-dependencies]
+wasmparser = "0.264.0"
+object = { version = "0.37.3", features = ["read"] }
+serde_json = "1.0"

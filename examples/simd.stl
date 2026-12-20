@@ -1,0 +1,30 @@
+fn sum(a: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut total = 0;
+    while i < a.len() {
+        total = total + a[i];
+        i = i + 1;
+    }
+    total
+}
+
+fn dot(a: &[i32], b: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut total = 0;
+    while i < a.len() {
+        total = total + a[i] * b[i];
+        i = i + 1;
+    }
+    total
+}
+
+fn positive(a: &[i32]) -> i32 {
+    let mut total = 0;
+    let mut i: usize = 0;
+    while i < a.len() {
+        let x = a[i];
+        total = total + if x > 0 { x } else { 0 };
+        i = i + 1;
+    }
+    total
+}

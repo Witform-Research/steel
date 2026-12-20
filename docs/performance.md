@@ -1,0 +1,207 @@
+# Steel performance measurements
+
+Compilation latency, generated code speed, and the cost of running a restricted agent are different measurements. [Rattle's README](https://github.com/anthropics/rattle/blob/main/README.md) describes a goal of ten times faster debug builds and sub-100 ms incremental builds. Steel Stage 0 performs a fresh compilation per CLI call. None of the following numbers measure Rattle or incremental compilation.
+
+## Reproduce
+
+From the repository root, with Node, Rust and the system linker available, run
+
+```sh
+cargo build --release -p steel-cli
+node scripts/bench-native.mjs
+node scripts/bench-suite.mjs
+node scripts/bench-simd.mjs
+cargo build -p steel-cli
+node scripts/bench-check.mjs target/debug/stl
+```
+
+Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
+
+## AVX2 and register-only functions on Windows x86-64
+
+Steel took less time in **28 of 40 median comparisons**. It was faster in all three rounds in 22 cases. Rust was faster by median in the other 12. The matrix counts individual input sizes and alignments of ten small kernels, so it cannot predict performance on a new application.
+
+The [AVX2 log](benchmarks/avx2-windows.txt) records three runs on an Intel Core i5-12450HX with Windows x86-64 and rustc 1.99.0. The [baseline log](benchmarks/portable-windows.txt) is a separate single control run. In each AVX2 round Steel used `-O3 --cpu=avx2` and Rust used `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`. Disassembly of both objects confirmed YMM operations for the three slice kernels. The algorithms use wrapping integer semantics. The Rust loop controls in the comparison use the matched polynomial, recurrence or ordered update from the [loop suite](../scripts/bench-suite.mjs). The direct and partially optimized implementations remain in the raw output.
+
+For new runs, use the following commands after the release build. The last command recomputes the table from the saved run without executing any compiled kernels.
+
+```sh
+node scripts/bench-report.mjs --avx2
+node scripts/bench-report.mjs --generic
+node scripts/bench-report.mjs docs/benchmarks/avx2-windows.txt
+```
+
+The recorded machine used logical CPU 2. The following PowerShell example limits the benchmark and its child processes for the duration of the run.
+
+```powershell
+$process = [System.Diagnostics.Process]::GetCurrentProcess()
+$original = $process.ProcessorAffinity
+try {
+    $process.ProcessorAffinity = [intptr]4
+    node scripts/bench-report.mjs --avx2
+} finally {
+    $process.ProcessorAffinity = $original
+}
+```
+
+The [SIMD suite](../scripts/bench-simd.mjs) checks a wrapping scalar reference for 325 lengths at eight offsets per kernel. Timed inputs start one and two integers into the allocation. The additional aligned cases start both streams on 32-byte boundaries. The [sample functions](../examples/small.stl) use the same source bodies, separate objects and the same C ABI. Their driver checks extreme inputs and measures two million indirect calls per sample after a warm-up batch. The loop and slice suites calibrate each batch toward five milliseconds, capped at 4,194,304 calls. Each round uses nine timed batches in rotated order. All results exclude compilation, linking and process startup.
+
+Each table entry is the median of the three paired percentages `100 * (1 - Steel_ns / Rust_ns)` computed from the reported per-round medians. A positive number favors Steel. Negative values favor Rust. For very short calls the harness and measurement noise are substantial. Even on a single logical processor the absolute timings varied. The round counts show how often the ordering was consistent.
+
+| Case | Time saved by Steel (%) | Rounds with lower time |
+| --- | ---: | ---: |
+| sum 3 | -2.7 | 1 |
+| sum 16 | 39.3 | 3 |
+| sum 127 | 5.1 | 2 |
+| sum 4096 | 31.6 | 3 |
+| sum 65536 | 39.2 | 3 |
+| sum 4096 aligned | 3.8 | 3 |
+| sum 65536 aligned | -0.9 | 1 |
+| dot 3 | 2.1 | 3 |
+| dot 16 | 34.1 | 3 |
+| dot 127 | 11.9 | 3 |
+| dot 4096 | 11.8 | 3 |
+| dot 65536 | 13.5 | 2 |
+| dot 4096 aligned | -3.0 | 1 |
+| dot 65536 aligned | -7.5 | 0 |
+| positive 3 | -28.2 | 0 |
+| positive 16 | 45.7 | 3 |
+| positive 127 | 13.3 | 3 |
+| positive 4096 | 13.6 | 3 |
+| positive 65536 | 32.7 | 3 |
+| positive 4096 aligned | 3.0 | 2 |
+| positive 65536 aligned | 0.5 | 2 |
+| cycle4 4 | 3.4 | 3 |
+| cycle4 64 | -0.7 | 1 |
+| cycle4 4096 | -1.4 | 1 |
+| cycle4 65536 | 1.3 | 3 |
+| mixed 4 | -9.3 | 0 |
+| mixed 64 | -1.3 | 1 |
+| mixed 4096 | 6.0 | 2 |
+| mixed 65536 | -2.0 | 1 |
+| feedback 4 | 12.1 | 3 |
+| feedback 64 | 14.7 | 3 |
+| feedback 4096 | 8.7 | 3 |
+| feedback 65536 | 0.9 | 3 |
+| branch 4 | 8.8 | 3 |
+| branch 64 | 3.4 | 3 |
+| branch 4096 | 11.0 | 3 |
+| branch 65536 | 15.0 | 3 |
+| add | -2.7 | 0 |
+| smaller | 3.8 | 2 |
+| score | -8.3 | 1 |
+
+### Independent repeat
+
+A [second three-round run](benchmarks/avx2-repeat-windows.txt) on the same machine using `node scripts/bench-report.mjs --avx2` gave Steel the lower median in 29 of 40 cases and all three rounds in 21. At length 4096 the shifted sum, dot product, positive sum, recurrence and state-dependent branch favored Steel in every round of both runs. The aligned dot product favored Rust by median in both runs. The two logs are reported separately to expose variation.
+
+### What changed
+
+* At 4096 elements, the default offsets favored Steel across all three rounds for sum, dot and positive sum. The aligned dot product favored Rust in two rounds. At 65536 aligned elements Rust won the dot product in every round. A comparison using only shifted inputs would hide that difference.
+* The ordered branch and the affine recurrence favored Steel across all tested lengths in every round. The two other polynomial cases were sensitive to length and had mixed outcomes.
+* The Windows `.text` section of the three small functions measured 80 bytes with Steel `-O2`, 87 bytes with fixed 32-byte leaf alignment and 39 bytes with the final size-dependent alignment. `add` became `lea` followed by `ret`. All three avoid stack frames. Rust still measured lower times for `add` and `score` by median.
+* Native AVX2 requires compatible hardware and OS state. These tests cover the native x86-64 backend on Windows. The restricted Wasm path retains its separate verifier and execution budget.
+
+## Earlier 128-bit SIMD and branch selection on Windows x86-64
+
+These measurements predate the x86-64 leaf emitter and the additional alignment cases.
+
+At 4096 elements, Steel used 10–24% less time for an integer sum and 4–6% less time for the state-dependent branch than the corresponding optimized Rust controls. The dot product changed winner between runs. Rust was faster on all three periodic calculations when given the same closed forms at this length.
+
+The [recorded output](benchmarks/native-o3-windows.txt) contains two complete runs on an Intel Core i5-12450HX with rustc 1.99.0. Both compilers targeted baseline x86-64 with optimization level 3. The Rust builds disabled overflow checks to match wrapping integer arithmetic. Each comparison uses separately compiled functions called indirectly through the same C ABI in one process. The driver supplies runtime inputs through `black_box` and consumes a checksum. It calibrates batches separately for each case and rotates their order. Each value is the median of nine batches in nanoseconds per call. Startup, linking, validation and input allocation are outside the timed region.
+
+To repeat the CPU affinity used here, run the following in a fresh PowerShell process on a machine with logical processor 2 available. The original mask is restored when the measurements finish.
+
+```powershell
+$process = [System.Diagnostics.Process]::GetCurrentProcess()
+$original = $process.ProcessorAffinity
+try {
+    $process.ProcessorAffinity = [intptr]4
+    foreach ($run in 1, 2) {
+        node scripts/bench-suite.mjs
+        node scripts/bench-simd.mjs
+    }
+} finally {
+    $process.ProcessorAffinity = $original
+}
+```
+
+### Checked slices
+
+The [SIMD benchmark](../scripts/bench-simd.mjs) uses the [Steel examples](../examples/simd.stl) and idiomatic Rust iterator reductions. Both receive pointers to the same live slice descriptors and compute the same sums modulo 2^32. The dot product requires the second slice to cover the first. The driver checks a scalar reference at 262 lengths and four starting offsets per kernel, including empty inputs and both signed integer extremes. The timed slices start one and two elements into the allocation.
+
+| 4096 elements | Steel -O2, runs 1 / 2 | Steel -O3, runs 1 / 2 | Rust -O3, runs 1 / 2 |
+| --- | ---: | ---: | ---: |
+| Sum | 1510.11 / 1577.29 | 129.89 / 135.18 | 170.57 / 150.03 |
+| Dot product | 2150.00 / 2168.85 | 638.18 / 665.06 | 651.88 / 650.00 |
+| Sum of positive values | 2902.05 / 2888.18 | 257.69 / 257.71 | 264.86 / 263.67 |
+
+The largest change relative to Steel's own scalar implementation was about 11.6×. Rust won all three length-16 cases in both runs. The positive-sum margin at length 4096 was only 2–3%. The data fit different cache levels at different lengths and these repeated calls favor warm inputs. Two medians do not establish statistical significance.
+
+### Equal mathematical transformations
+
+The [loop suite](../scripts/bench-suite.mjs) checks 519 lengths and seven seeds per loop, then checks very large lengths including `usize::MAX` against bounded formulas on 64-bit targets. The original Rust source and grouped implementations remain in the output. The additional prefix column uses a full period and a selected remainder. For the recurrence it also uses the same four-bit composition table. The matched column gives Rust the same polynomial coefficients and prefix lookup as Steel. The branch control unrolls the same three ordered updates per period. All functions take the seed and length at runtime.
+
+| 4096 iterations | Steel -O3, runs 1 / 2 | Rust direct, runs 1 / 2 | Rust matched, runs 1 / 2 |
+| --- | ---: | ---: | ---: |
+| Period-four sum | 1.62 / 1.50 | 242.82 / 280.83 | 1.37 / 1.37 |
+| Period-three and period-five products | 2.44 / 2.29 | 4450.39 / 3401.17 | 2.13 / 2.07 |
+| Affine recurrence | 4.13 / 3.39 | 2781.84 / 2891.41 | 2.81 / 3.29 |
+| State-dependent branch | 2209.18 / 2186.72 | 2427.54 / 2411.04 | 2361.82 / 2284.77 |
+
+The large ratios versus direct loops include an algorithm change. At the shortest durations the call and timing harness account for a meaningful part of the measurement. No ratio here applies to all programs, other CPUs, compilation latency or the isolated Wasm profile. For the specific optimization guards see [native selection](ir-spec.md#native-x86-64-selection).
+
+## Historical measurements before native SIMD and branch selection
+
+The [loop suite](../scripts/bench-suite.mjs) compiles the same four loop bodies to separate native objects with Steel `-O3` and rustc 1.99.0 `-Copt-level=3`. The Rust controls use wrapping integer semantics. Both receive the seed and length at runtime through the same C ABI. A third implementation gives Rust each grouping formula explicitly. It measures how fast the alternative algorithm can run when the programmer supplies it.
+
+For every loop, the driver checks 519 lengths and seven seeds including both i32 extremes. It calls all implementations indirectly, cycles the test order, uses black-box inputs and consumes the result. Each of nine timed samples uses a separately calibrated batch. The numbers below are median nanoseconds per call for 4096 original iterations in two runs on the same machine. The [full output](benchmarks/periodic-windows.txt) includes sizes 4, 64, 4096 and 65536.
+
+| Loop | Steel, runs 1 / 2 | Rust, same source | Rust, manually grouped |
+| --- | ---: | ---: | ---: |
+| Sum over four elements | 15.83 / 20.22 | 408.33 / 404.00 | 5.57 / 7.20 |
+| Subtract products of periods three and five | 61.50 / 60.34 | 7978.52 / 12889.84 | 47.14 / 46.84 |
+| Multiply the previous total by three and add a cyclic term | 30.09 / 35.49 | 2972.27 / 3022.07 | 19.62 / 23.70 |
+| Conditional update based on previous total | 8934.77 / 9207.81 | 5281.05 / 6542.58 | — |
+
+Steel recognizes the first three [loop shapes](ir-spec.md#periodic-loop-reductions) automatically. The work scales with the period for sums and with the period plus the logarithm of the number of cycles for the affine update. At length 4096 the mixed-period loop was about 130–214 times faster than the same source compiled by Rust. Hand-grouped Rust was faster than Steel on all three at this size. Rust also won every four-iteration test and the conditional loop at every tested length. Machine load and CPU frequency affected timings. These are workload-specific algorithmic wins. They do not establish a general speed ratio.
+
+### Bounded Wasm example
+
+Run `node scripts/run-agent.mjs examples/periodic.stl --max-stack-bytes=0 1000000000` after building the release CLI. The [example](../examples/periodic.stl) sums products of two repeating signals. In one period of 15 samples each pair of residues occurs once. The reference sum over a complete period is 30. The first 10 terms contribute another 17 after 66,666,666 complete periods. The result is 1,999,999,997. Steel evaluates only the 15 weighted terms. The binary verifier reports one i32 input, zero pages, zero shadow stack bytes and the normal million-block ceiling. This test checks correctness and admission under the host limits. It does not measure wall-clock latency or the memory used by Node.
+
+## Object generation and single-loop comparison
+
+The [native benchmark](../scripts/bench-native.mjs) uses the same source body in both languages. Each call constructs four integers from a seed and sums cyclically indexed elements in a loop. It compares optimized object generation without linking. Steel uses `-O2 --emit=obj` with Cranelift and Rust uses `--emit=obj -Copt-level=2`. The script invokes the selected compiler directly where possible. Timings include process startup and file I/O. They exclude building the compilers.
+
+A Rust driver links both independent objects into one process. It checks each kernel against a reference sum for every length from 0 through 4096, exercises positive and negative seeds, and compares checksums. It then times 4096 calls per sample with 4096 loop iterations per call. The timed section excludes compilation, linking, process startup, reference validation and printing.
+
+In the [paired run](benchmarks/periodic-windows.txt) with a local binary saved immediately before periodic reductions, current Steel emitted its object in 53.12 ms, previous Steel in 56.14 ms and Rust in 142.74 ms. Execution took 15 ns, 4464 ns and 400 ns per call respectively. All three checksums were 142573568. This `-O2` single-loop benchmark has fixed batch sizes. Use the calibrated suite above to compare short operations.
+
+### Earlier measurements before periodic reductions
+
+The following historical comparison measured scalar promotion and unsigned-remainder range analysis on the same platform. Each row belongs to that earlier test session.
+
+| Compiler | Object generation, 7 samples | Execution per call, 9 samples |
+| --- | ---: | ---: |
+| Earlier Steel | 98.85 ms | 15.109 µs |
+| Steel with SSA promotion and range analysis | 96.94 ms | 11.919 µs |
+| Rust | 268.35 ms | 0.834 µs |
+
+All checksums were 142573568. The new Steel kernel took about 21% less time than the earlier one. Steel generated its object about 2.77 times faster than Rust, while Rust executed this kernel about 14.3 times faster. A second paired run gave 95.24 ms and 12.101 µs for Steel, 266.04 ms and 0.855 µs for Rust. The short test is sensitive to startup overhead. Rust and Steel have different language features and checking costs. These results cover one scalar reduction on one machine and exclude the Wasm agent runner.
+
+## Frontend scalability
+
+The [check benchmark](../scripts/bench-check.mjs) generates an integer match with a catch-all and times `stl check` including process startup. The old verifier maintained sets of dominators. The current verifier computes immediate dominators and answers dominance queries with tree intervals. The table shows five-sample debug medians before and after the change, using binaries saved during development. The second binary also includes additional safety checks.
+
+| Explicit arms | Earlier Steel | Updated Steel |
+| ---: | ---: | ---: |
+| 32 | 56.36 ms | 58.42 ms |
+| 256 | 129.73 ms | 53.56 ms |
+| 512 | 369.18 ms | 69.42 ms |
+
+The largest case improved about 5.3 times. The small case shows no clear improvement. Tests compare the new dominance algorithm against independent path removal on all 512 directed graphs of three nodes.
+
+## What to measure next
+
+Repeat the matched controls on independent x86-64 hosts and include cold inputs, larger working sets and application programs. Investigate small-input overhead, register pressure for dot products and aggregate copies. Measure cold object generation, repeated edits, full linking and execution separately. For [finite policies](agent-profile.md), measure offline table generation and subsequent data lookup separately from direct computation.

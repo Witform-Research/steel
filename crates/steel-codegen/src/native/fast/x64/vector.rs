@@ -1,0 +1,231 @@
+//! AVX2 reductions over one or two shared i32 slices. Inputs are the first
+//! two integer ABI registers. r8 = n, r9 = element index, r10 = end/zero,
+//! r11d = scalar temporary. ymm0..3 are independent sums, ymm4..5 scratch.
+//! All six vector registers are volatile even under the Windows x64 ABI.
+use super::*;
+
+#[derive(Clone, Copy)]
+enum Term {
+    Read,
+    Product(AsmRegister64),
+    Positive,
+    Negative,
+}
+
+fn classify(p: &Plan, id: Id) -> Option<(usize, Term)> {
+    let read = |id: Id| match p.nodes[id] {
+        Node::Read(i) if p.checked.contains(&i) && i < INPUT.len() => Some(i),
+        _ => None,
+    };
+    match p.nodes[id] {
+        Node::Read(_) => Some((read(id)?, Term::Read)),
+        Node::Binary(Op::Multiply, l, r) => Some((read(l)?, Term::Product(INPUT[read(r)?]))),
+        Node::Select(c, t, f) => {
+            let Node::Binary(op, l, r) = p.nodes[c] else {
+                return None;
+            };
+            let zero = |id: Id| matches!(p.nodes[id], Node::Const(0));
+            let less = match op {
+                Op::Less | Op::LessEqual => true,
+                Op::Greater | Op::GreaterEqual => false,
+                _ => return None,
+            };
+            // Both choices give zero at equality. Normalize comparisons
+            // with zero on either side and either order of the two arms.
+            let (v, negative) = if zero(r) {
+                (l, less)
+            } else if zero(l) {
+                (r, !less)
+            } else {
+                return None;
+            };
+            let negative = if t == v && zero(f) {
+                negative
+            } else if f == v && zero(t) {
+                !negative
+            } else {
+                return None;
+            };
+            Some((
+                read(v)?,
+                if negative {
+                    Term::Negative
+                } else {
+                    Term::Positive
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+impl Term {
+    fn accumulate(
+        self,
+        a: &mut CodeAssembler,
+        base: AsmRegister64,
+        disp: i32,
+        sum: AsmRegisterYmm,
+    ) -> Encoded<()> {
+        let src = ymmword_ptr(base + r9 * 4 + disp);
+        match self {
+            Self::Read => return a.vpaddd(sum, sum, src),
+            Self::Product(other) => {
+                a.vmovdqu(ymm4, src)?;
+                a.vpmulld(ymm4, ymm4, ymmword_ptr(other + r9 * 4 + disp))?;
+            }
+            Self::Positive => a.vpmaxsd(ymm4, ymm5, src)?,
+            Self::Negative => a.vpminsd(ymm4, ymm5, src)?,
+        }
+        a.vpaddd(sum, sum, ymm4)
+    }
+}
+
+pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> Encoded<bool> {
+    let Some((first, term)) = classify(p, id) else {
+        return Ok(false);
+    };
+    let Some(Node::Const(initial)) = p.initial.and_then(|i| p.nodes.get(i)) else {
+        return Ok(false);
+    };
+    if p.checked.iter().any(|&i| i >= INPUT.len()) {
+        return Ok(false);
+    }
+    let base = INPUT[first];
+    let mut trap = a.create_label();
+    let mut guard = false;
+    match p.limit {
+        Some(Limit::Len(i)) if i < INPUT.len() => a.mov(r8, qword_ptr(INPUT[i] + 8))?,
+        Some(Limit::Arg(i)) if i < INPUT.len() => a.mov(r8, INPUT[i])?,
+        Some(Limit::Fixed(n)) => a.mov(r8d, n)?,
+        _ => return Ok(false),
+    }
+    // Prove every input covers [0,n) before replacing its descriptor
+    // with a data pointer. This includes checked but unused input reads.
+    for &i in &p.checked {
+        if p.limit != Some(Limit::Len(i)) {
+            a.cmp(r8, qword_ptr(INPUT[i] + 8))?;
+            a.ja(trap)?;
+            guard = true;
+        }
+    }
+    for &i in &p.checked {
+        a.mov(INPUT[i], qword_ptr(INPUT[i]))?;
+    }
+
+    let mut scalar = a.create_label();
+    let mut vectors = a.create_label();
+    let mut setup = a.create_label();
+    let mut lane_numbers = a.create_label();
+    let mut batch = a.create_label();
+    let mut group = a.create_label();
+    let mut reduce = a.create_label();
+    let mut tail = a.create_label();
+    let mut finish = a.create_label();
+
+    a.xor(r9d, r9d)?;
+    a.xor(eax, eax)?;
+    a.cmp(r8, 8)?;
+    a.jb(scalar)?;
+    a.vpxor(ymm0, ymm0, ymm0)?;
+    if matches!(term, Term::Positive | Term::Negative) {
+        a.vpxor(ymm5, ymm5, ymm5)?;
+    }
+    a.cmp(r8, 32)?;
+    a.jb(vectors)?;
+    // For large inputs align the first stream without ever rounding an
+    // address down. Count only the first k lanes of a valid 8-element load.
+    a.cmp(r8, 256)?;
+    a.jb(setup)?;
+    a.mov(r10, base)?;
+    a.neg(r10d)?;
+    a.and(r10d, 31)?;
+    a.je(setup)?;
+    term.accumulate(a, base, 0, ymm0)?;
+    a.mov(r9d, r10d)?;
+    a.shr(r9d, 2)?;
+    a.vmovd(xmm4, r9d)?;
+    a.vpbroadcastd(ymm4, xmm4)?;
+    a.vpcmpgtd(ymm4, ymm4, ymmword_ptr(lane_numbers))?;
+    a.vpand(ymm0, ymm0, ymm4)?;
+    a.set_label(&mut setup)?;
+    a.lea(r10, ptr(r8 - 32))?;
+    for sum in [ymm1, ymm2, ymm3] {
+        a.vpxor(sum, sum, sum)?;
+    }
+    a.set_label(&mut batch)?;
+    for (j, sum) in [ymm0, ymm1, ymm2, ymm3].into_iter().enumerate() {
+        term.accumulate(a, base, 32 * j as i32, sum)?;
+    }
+    a.add(r9, 32)?;
+    a.cmp(r9, r10)?;
+    a.jbe(batch)?;
+    a.vpaddd(ymm0, ymm0, ymm1)?;
+    a.vpaddd(ymm2, ymm2, ymm3)?;
+    a.vpaddd(ymm0, ymm0, ymm2)?;
+    // r10 is the last legal start, so the subtraction cannot wrap.
+    a.set_label(&mut vectors)?;
+    a.lea(r10, ptr(r8 - 8))?;
+    a.cmp(r9, r10)?;
+    a.ja(reduce)?;
+    a.set_label(&mut group)?;
+    term.accumulate(a, base, 0, ymm0)?;
+    a.add(r9, 8)?;
+    a.cmp(r9, r10)?;
+    a.jbe(group)?;
+
+    a.set_label(&mut reduce)?;
+    a.vextracti128(xmm1, ymm0, 1)?;
+    a.vpaddd(xmm0, xmm0, xmm1)?;
+    for order in [0x4e, 0xb1] {
+        a.vpshufd(xmm1, xmm0, order)?;
+        a.vpaddd(xmm0, xmm0, xmm1)?;
+    }
+    a.vmovd(eax, xmm0)?;
+    a.vzeroupper()?;
+
+    a.set_label(&mut scalar)?;
+    a.cmp(r9, r8)?;
+    a.je(finish)?;
+    if matches!(term, Term::Positive | Term::Negative) {
+        a.xor(r10d, r10d)?;
+    }
+    a.set_label(&mut tail)?;
+    let src = dword_ptr(base + r9 * 4);
+    if matches!(term, Term::Read) {
+        a.add(eax, src)?;
+    } else {
+        a.mov(r11d, src)?;
+        match term {
+            Term::Product(other) => a.imul_2(r11d, dword_ptr(other + r9 * 4))?,
+            Term::Positive => {
+                a.test(r11d, r11d)?;
+                a.cmovs(r11d, r10d)?;
+            }
+            Term::Negative => {
+                a.test(r11d, r11d)?;
+                a.cmovns(r11d, r10d)?;
+            }
+            Term::Read => {}
+        }
+        a.add(eax, r11d)?;
+    }
+    a.inc(r9)?;
+    a.cmp(r9, r8)?;
+    a.jb(tail)?;
+    a.set_label(&mut finish)?;
+    if subtract {
+        a.neg(eax)?;
+    }
+    if *initial != 0 {
+        a.add(eax, *initial)?;
+    }
+    a.ret()?;
+    if guard {
+        a.set_label(&mut trap)?;
+        a.ud2()?;
+    }
+    a.set_label(&mut lane_numbers)?;
+    a.dd(&[0, 1, 2, 3, 4, 5, 6, 7])?;
+    Ok(true)
+}

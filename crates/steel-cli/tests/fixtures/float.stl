@@ -1,0 +1,4 @@
+fn steel_rem(x: f64, y: f64) -> f64 { x % y }
+fn steel_guard(flag: bool, divisor: i32) -> bool { flag || (10 / divisor > 1) }
+fn steel_byte(x: u8, y: u8) -> u8 { x + y }
+fn steel_i64(x: i64, y: i64) -> i64 { x * y - y }

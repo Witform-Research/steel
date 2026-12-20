@@ -1,0 +1,41 @@
+fn factorial(n: i32) -> i32 {
+    let mut i = 1;
+    let mut result = 1;
+    loop {
+        if i > n { break; }
+        result = result * i;
+        i = i + 1;
+    }
+    result
+}
+
+fn sum(n: i32) -> i32 {
+    let mut i = 0;
+    let mut result = 0;
+    while i < n {
+        i = i + 1;
+        if i == 2 { continue; }
+        result = result + i;
+    }
+    result
+}
+
+fn loop_result() -> i32 { loop { break factorial(5); } }
+
+fn trap() -> bool {
+    let zero = 0;
+    1 / zero == 0
+}
+
+fn guarded(n: i32) -> i32 {
+    if n == 0 { return 4; } else if n == 1 { return 5; } else { return 6; }
+}
+
+fn main() -> i32 {
+    let a = false && trap();
+    let b = true || trap();
+    let value = if !a && b && sum(3) == 4 && guarded(0) == 4 {
+        loop_result()
+    } else if false { 2 } else { 0 };
+    value
+}

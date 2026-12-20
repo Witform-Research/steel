@@ -1,0 +1,125 @@
+# Steel MIR specification
+
+MIR is the typed control-flow representation produced after name resolution and type checking. It combines single-assignment values with explicit stack storage for mutable, address-taken and aggregate values.
+
+## Functions and blocks
+
+Each function contains a value arena and a sequence of basic blocks. Every block has parameters, zero or more instructions and one terminator. Each SSA value is defined once. Function parameters are the entry block parameters. Edges supply values to destination block parameters, which serve as joins.
+
+```text
+fn @sum(%a: i32, %b: i32) -> i32 {
+bb0:
+  %v0: i32 = add %a, %b
+  return %v0
+}
+```
+
+`if` creates then, else and merge blocks. A result-producing branch passes its value to the merge block. `while` and `loop` create header, body and exit blocks. `continue` jumps to the header and `break` jumps to the exit, supplying a result for a value-producing `loop`. Short-circuit `&&` and `||` use conditional edges.
+
+Capability types (`FsReadCap`, `FsWriteCap`, `NetCap`, `EnvCap`, `ClockCap`) appear in typed HIR/MIR signatures but are zero-sized authority markers. MIR verification disallows capability storage and return. Both backends erase capability parameters and call arguments when assigning physical ABI indices. The WASI lowering uses the declared intrinsic identity to emit `fd_write` or `clock_time_get` without a runtime capability value.
+
+A variant constructor allocates an enum slot, writes the declaration-order tag at offset zero and stores an optional payload at the shared aligned offset. Both addresses use `FieldAddr`. A `match` lowers to tests in source order. An enum test loads the tag and branches before reading its payload. Successful arms pass their result to a common block parameter. Diverging arms have no outgoing edge to that join. An impossible residual case terminates in `Unreachable`.
+
+## Instructions
+
+| Instruction | Meaning |
+| --- | --- |
+| `Constant` | Produce a typed literal |
+| `Assign` | Copy an SSA value |
+| `BinaryOp`, `UnaryOp` | Compute a typed operation |
+| `Call` | Call a resolved function with typed arguments |
+| `StackSlot` | Allocate storage with the recorded type, size and alignment |
+| `FieldAddr` | Address a field, enum tag, payload or literal element at a static offset |
+| `IndexCast` | Convert a nonnegative signed index to the target word width |
+| `CountCast` | Convert a repetition count from `usize` to the accumulator's width, keeping the low bits on narrowing and zero-extending on widening |
+| `IndexAddr` | Compute the checked address of element `i` using the element stride |
+| `SliceLen` | Read the second word of a slice |
+| `SliceInit` | Write the advanced data address and count of a checked subrange |
+| `AddressOf` | Form a typed reference to a place |
+| `Load` | Read a value from a place |
+| `Store` | Write a value to a writable place |
+
+Aggregates use their layout when copied. Field addresses retain their base and offset in MIR, so the verifier can check them against the recorded layout. See [memory model](memory-model.md) for representation and ABI details.
+
+## Terminators
+
+- `Return` exits with an optional result matching the function signature.
+- `Goto` transfers control to a block with arguments.
+- `Branch` selects an edge using a boolean condition and supplies its arguments.
+- `Unreachable` traps if executed.
+
+## Verification and optimization
+
+The verifier checks block and value IDs, unique definitions, dominance, edge argument types, function calls, returns, stack layouts, field offsets and memory operation types. Stores and mutable references require writable address provenance.
+
+Dynamic indexing uses an unsigned `i < len` branch. Signed inputs first require `i >= 0`. Subranges check `start <= end` and `end <= len`. Failure leads to `Unreachable`. Verification reconstructs the required comparisons from exclusive predecessor edges or checks a static proof. The element type and stride must agree with the base. For example, an unsigned remainder by a known positive integer at most the fixed array length proves an index is in range. Signed remainders and unknown divisors retain guards. Missing evidence or an invalid stride produces `E3128`.
+
+Dominance uses immediate dominators in reverse postorder and subtree intervals. A scalar slot used solely by direct loads and stores may be promoted to SSA at optimization time. Backward liveness determines block arguments and all incoming edges supply the current value. Address-taken variables and aggregates retain their slots.
+
+`steel_mir::optimize` folds safe constant operations, simplifies constant branches and removes unreachable blocks. It retains operations whose folding would remove a runtime trap. Memory operations remain observable. `PrettyPrinter` prints deterministic block IDs, offsets and memory operations for `stl emit-mir` and snapshot tests.
+
+## Periodic loop reductions
+
+After scalar promotion, folding and removal of unreachable blocks, the optimizer checks a two-parameter loop header with an induction variable initialized to zero, comparison `i < n` against an invariant limit, and a unit increment. It tracks the accumulator separately from the index through block arguments. The supported body has a single path and no calls, allocations or writes. It cannot expose an intermediate counter or accumulator. The pass skips unsupported shapes, including still-guarded accesses and floating-point reductions.
+
+A term independent of the state has period one. An index remainder `i % k` contributes the positive constant period `k`. Pure combinations of repeating terms have a common period given by the least common multiple. Inference stops above 65536 or if arithmetic overflows. A data-dependent branch keeps the original CFG.
+
+For integer sums or differences, only residues `0 <= i < min(n, p)` execute. Each occurs `1 + (n - 1 - i) / p` times. Multiplying by this count preserves wrapping arithmetic in the accumulator's width. A zero or negative limit skips the body and the count expression entirely. The number of iterations is bounded by the period.
+
+For `x = a*x + term(i)` or subtraction with constant multiplier and a fixed-width integer accumulator, the first period runs normally. The whole period maps `x` to `A*x + B` where `A = a^p` and `B = x_after - A*x_initial`. Composing a transformation with itself gives `(A*A, A*B+B)`. A loop halves the remaining whole-period count and applies the current transformation for each odd count. The original body handles the final partial period. This preserves order even when the multiplier is zero or even. For fewer than one period the original body completes directly.
+
+The new blocks are ordinary checked MIR and use the same Wasm dispatcher budget. The optimizer can change the number of charged block entries. Structural MIR verification checks types, dominance, edges and bounds evidence. Equivalence of the transformation is tested against unoptimized execution and reference calculations.
+
+## Native x86-64 selection
+
+For native `-O3`, the selector examines verified, simplified SSA before the portable periodic rewrite. `emit-mir --opt` still prints the portable graph. All variants retain the original signature. The selector works on complete functions returning `i32` with parameters drawn from `i32`, `usize` and shared `&[i32]`. The analysis limits functions to 48 blocks, 512 value IDs, 96 expression nodes and a bounded walk. Unsupported or over-budget functions use ordinary lowering.
+
+### Predication and SIMD
+
+An eligible conditional has two paths that return a value or feed the loop header. Comparisons use signed `i32` ordering. The selector may evaluate both sides only for total expressions using wrapping addition, subtraction, multiplication, comparisons and selection. Calls, observable writes, variable division and conditional slice reads prevent this transformation. A shared addition or subtraction can be factored out of a selection. When the comparison depends on the accumulator, updates stay ordered. Short periodic conditional loops can unroll one period and select each remaining update in order.
+
+Slice reductions start at index zero, use `i < n` with an invariant unsigned limit and advance by one. Every accepted slice read uses that exact index and an unconditional bounds check. A native descriptor points to the data and records the length in elements. For each input the backend proves the limit is its length or checks `n <= len` once before reading elements. An undersized input traps. This can move the trap earlier because there are no intervening external effects or other traps. Native callers must supply valid, live descriptors and backing storage.
+
+The baseline Cranelift vector loop uses four independent `i32x4` accumulators for groups of 16 elements. A second loop takes complete groups of four. Both round their upper limit down before loading, so a vector never extends past the checked range. Loads require no SIMD alignment. Two lane shuffles and additions combine the partial sums. Zero to three final elements execute as scalars. Reassociation is valid modulo 2^32 for independent additive terms, including a dot product. Floating point and general loop-carried state are excluded. Predication is a performance choice and makes no constant-time guarantee.
+
+### AVX2 reductions and register use
+
+On supported x86-64 hosts, `--cpu=native` and `--cpu=avx2` permit eight-lane integer reductions for sums, elementwise products and comparisons selecting the input or zero. The path accepts a constant initial value and reads from the first two integer ABI argument registers. It preserves subtraction by negating the sum before adding the initial value. Products use the low 32 bits of each lane. Min and max use signed order. Other expressions keep the 128-bit or scalar lowering.
+
+The leaf loads the limit before replacing any descriptor with its data pointer. A failed length comparison branches to `ud2` before the first element load. Lengths below eight use the scalar path. At 256 elements or more the first stream can be aligned by consuming zero to seven elements. A full, in-bounds load starts at the original data pointer. A lane mask retains only the prefix leading up to the next vector boundary. The index advances by precisely that count. Unaligned loads remain valid for the other stream.
+
+The four-vector loop executes only when the next start is at most `n - 32`, after establishing `n >= 32`. The first aligned start is at most seven when `n >= 256`, otherwise it is zero. The remaining single vectors use the corresponding `n - 8` test after establishing `n >= 8`. The high and low 128-bit halves combine before two in-register shuffles. `vzeroupper` runs on leaving the vector path. The last zero to seven elements use scalar operations.
+
+The loop carries four independent sums in YMM0 through YMM3. YMM4 and YMM5 are scratch registers. The generated functions use only registers volatile on their target ABI. The small-expression emitter keeps argument registers intact and uses EAX, R10D and R11D for results and temporaries. It recognizes a bounded tree of pure arithmetic and selects. Deeper trees use Cranelift. Simple additions and small constant multiples can use `lea`. These templates never change the stack pointer or issue calls.
+
+For short state-dependent loops the selector may recognize a comparison of the accumulator against a fixed input choosing between adding and subtracting the same periodic term. Two candidate values are computed with `lea`, preserving comparison flags for `cmov`. A countdown executes whole periods and any remaining updates in order.
+
+### Periodic specialization
+
+For short periods `p` from 2 through 16, the backend can evaluate one period and a prefix using `q = n / p` and `r = n % p`. When terms reduce to polynomials in one integer input of degree at most two, the compiler computes coefficients by wrapping arithmetic. It rejects products requiring higher degrees. A constant coefficient across all iterations can be multiplied directly by `n`. Otherwise the compiler combines the full-period contribution with the prefix for `r`. A stored prefix row contains three little-endian i32 coefficients and a scale. The remainder bounds the row index. Unsupported polynomials use ordinary runtime expressions.
+
+For an affine whole-period update `x -> A*x + B`, table row `j` and digit `d` encode the coefficients of `d * 16^j` repetitions in the form `m*x + k*B`. Composition uses only wrapping multiplication and addition. Each lookup masks the digit to four bits, indexing one of 16 read-only pairs. At most 16 rows cover the full 64-bit quotient. Higher rows may be omitted when the next transformation is the identity for every offset. The partial period is applied last, preserving the order of the recurrence.
+
+An x86-64 leaf can evaluate a supported polynomial with a constant initial state directly in volatile registers. Power-of-two periods use shifts and masks. For another period `d`, define `k = 64 + floor(log2(d))` and `m = ceil(2^k / d)`. The selector uses the high word of the product only if `m*d - 2^k <= 2^(k-64)`. This bounds the error below `1/d` over the full unsigned 64-bit domain, so the truncated quotient is exact. The remainder indexes a local table after the function return. All rows use constant sizes, and unsupported cases retain the existing code generator.
+
+## Shadow-stack accounting and Wasm manifest
+
+`steel_mir::shadow_stack::frame_layout` lays out each function's `StackSlot` values including array, enum and slice storage, plus aggregate call-result destinations, aligning each slot and rounding the frame to 16 bytes. WASI intrinsic wrappers reserve one 16-byte frame. `shadow_stack::analyze(program, main)` follows reachable CFG edges and calls. For an acyclic call graph it returns the exact largest sum of simultaneously active frames along any path from `main`; if a reachable cycle exists it returns `Unbounded`. Unreachable functions and unreachable blocks do not contribute. The Wasm backend rejects a statically bounded path whose frames exceed its 1 MiB shadow-stack limit.
+
+Each Wasm module includes a deterministic UTF-8 JSON custom section named `steel.manifest`, with this schema:
+
+```json
+{"abi_version":"0.1","capabilities":["FsWriteCap"],"max_stack_bytes":64}
+```
+
+`capabilities` is the sorted, duplicate-free list of capability parameters on `main`. `max_stack_bytes` is an integer for an acyclic reachable call graph or the string `"unbounded"` for recursion. The section is metadata and does not change Wasm execution semantics.
+
+For a closed computation, the compiler adds three fields. A module with a 48-byte frame and no calls can produce the following section.
+
+```json
+{"abi_version":"0.1","capabilities":[],"max_stack_bytes":48,"profile":"agent-v1","block_budget":1000000,"memory_pages":1}
+```
+
+The budget counts MIR block entries across all calls in an instance. A private global is checked and decremented at each dispatcher iteration. A zero budget traps before the next block runs. `memory_pages` is the fixed page count. [Agent profile](agent-profile.md) gives the host-side checks and trust assumptions.
+
+The CLI's `--message-format=json` option emits one JSON object per diagnostic line. Each record has `code`, `severity`, `message`, `file`, `line_start`, `col_start`, `line_end`, `col_end` and `suggestion`; source columns are one-based Unicode scalar positions, and unavailable locations are JSON `null`.

@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/steel-span",
+    "crates/steel-lexer",
+    "crates/steel-ast",
+    "crates/steel-parser",
+    "crates/steel-hir",
+    "crates/steel-types",
+    "crates/steel-mir",
+    "crates/steel-codegen",
+    "crates/steel-verify",
+    "crates/steel-cli",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
+version = "0.1.0"
+
+[workspace.dependencies]
+steel-span = { path = "crates/steel-span" }
+steel-lexer = { path = "crates/steel-lexer" }
+steel-ast = { path = "crates/steel-ast" }
+steel-hir = { path = "crates/steel-hir" }
+steel-types = { path = "crates/steel-types" }
+steel-mir = { path = "crates/steel-mir" }
+steel-codegen = { path = "crates/steel-codegen" }
+cranelift-codegen = "0.138.1"
+cranelift-frontend = "0.138.1"
+cranelift-module = "0.138.1"
+cranelift-object = "0.138.1"
+target-lexicon = "0.13.5"
+wasm-encoder = "0.263.0"
+

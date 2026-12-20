@@ -1,0 +1,111 @@
+# Steel v0.1 grammar
+
+This document describes the Stage 0 subset and planned v0.1 additions. EBNF repetition is `{ ... }`, optionality is `[ ... ]`, and terminals are quoted.
+
+## Core grammar implemented in Stage 0
+
+```ebnf
+program          = { function | struct-declaration | enum-declaration } , EOF ;
+enum-declaration = "enum" , identifier , "{" , variant , { "," , variant } , [ "," ] , "}" ;
+variant          = identifier , [ "(" , type , ")" ] ;
+struct-declaration = "struct" , identifier , "{" , [ fields ] , "}" ;
+fields           = field , { "," , field } , [ "," ] ;
+field            = identifier , ":" , type ;
+function         = "fn" , identifier , "(" , [ parameters ] , ")" ,
+                   [ "->" , type ] , block ;
+parameters       = parameter , { "," , parameter } , [ "," ] ;
+parameter        = [ "mut" ] , identifier , ":" , type ;
+type             = identifier | "(" , ")" | "&" , [ "mut" ] , type
+                 | "[" , type , ";" , integer , "]" | "&" , "[" , type , "]" ;
+block            = "{" , { statement | expression-statement } ,
+                   [ expression ] , "}" ;
+statement        = let-statement | return-statement | break-statement
+                 | continue-statement ;
+let-statement    = "let" , [ "mut" ] , identifier , [ ":" , type ] ,
+                   "=" , expression , ";" ;
+return-statement = "return" , [ expression ] , ";" ;
+break-statement  = "break" , [ expression ] , ";" ;
+continue-statement = "continue" , ";" ;
+expression-statement = expression , ";" ;
+expression       = logical-or , [ "=" , expression ] ;
+logical-or       = logical-and , { "||" , logical-and } ;
+logical-and      = equality , { "&&" , equality } ;
+equality         = comparison , { ( "==" | "!=" ) , comparison } ;
+comparison       = additive , { ( "<" | "<=" | ">" | ">=" ) , additive } ;
+additive         = multiplicative , { ( "+" | "-" ) , multiplicative } ;
+multiplicative   = unary , { ( "*" | "/" | "%" ) , unary } ;
+unary            = ( "-" | "!" | "*" | "&" , [ "mut" ] ) , unary | postfix ;
+postfix          = primary , { call-suffix | "." , identifier | subscript } ;
+subscript        = "[" , (expression | [ expression ] , ".." , [ expression ] ) , "]" ;
+call-suffix      = "(" , [ arguments ] , ")" ;
+arguments        = expression , { "," , expression } , [ "," ] ;
+primary          = integer | boolean | identifier | "(" , expression , ")"
+                 | block | if-expression | while-expression | loop-expression
+                 | struct-expression | match-expression | constructor
+                 | "[" , [ arguments ] , "]" ;
+constructor      = identifier , "::" , identifier , [ "(" , expression , ")" ] ;
+match-expression = "match" , expression , "{" , match-arm , { "," , match-arm } , [ "," ] , "}" ;
+match-arm        = pattern , "=>" , expression ;
+pattern          = "_" | boolean | [ "-" ] , integer | identifier
+                 | identifier , "::" , identifier , [ "(" , identifier , ")" ] ;
+if-expression    = "if" , expression , block , [ "else" , ( block | if-expression ) ] ;
+while-expression = "while" , expression , block ;
+loop-expression  = "loop" , block ;
+struct-expression = identifier , "{" , [ field-values ] , "}" ;
+field-values     = field-value , { "," , field-value } , [ "," ] ;
+field-value      = identifier , [ ":" , expression ] ;
+boolean          = "true" | "false" ;
+integer          = digit , { digit | "_" } ;
+identifier       = ( letter | "_" ) , { letter | digit | "_" } ;
+```
+
+A comma may be omitted after a block arm. An underscore discards the whole value or the payload in `Token::Number(_)`. Array and slice lengths are available as `.len` and `.len()`. Calls, indexing and field access bind more tightly than unary operators. Binary operators are left associative and assignment is right associative. A block's final expression without `;` is its tail value. Block expressions may also appear as statements without a semicolon. Struct literals in `if`, `while` and `match` inputs require parentheses to distinguish them from the following block.
+
+## Full v0.1 target additions
+
+```ebnf
+item             = function | struct-declaration | enum-declaration
+                 | module-declaration | use-declaration | extern-block ;
+function         = [ "pub" ] , [ "unsafe" ] , "fn" , identifier , "(" ,
+                   [ parameters ] , ")" , [ "->" , type ] , block ;
+struct-declaration = [ "pub" ] , "struct" , identifier , "{" ,
+                     [ field , { "," , field } , [ "," ] ] , "}" ;
+field            = [ "pub" ] , identifier , ":" , type ;
+enum-declaration = [ "pub" ] , "enum" , identifier , "{" ,
+                   variant , { "," , variant } , [ "," ] , "}" ;
+variant          = identifier | identifier , "(" , type-list , ")"
+                 | identifier , "{" , [ field , { "," , field } ] , "}" ;
+type-list        = type , { "," , type } , [ "," ] ;
+module-declaration = "mod" , identifier , ";" | "mod" , identifier , "{" , { item } , "}" ;
+use-declaration  = "use" , path , [ "as" , identifier ] , ";" ;
+extern-block     = "extern" , string , "{" , { extern-function } , "}" ;
+extern-function  = "fn" , identifier , "(" , [ parameters ] , ")" ,
+                   [ "->" , type ] , ";" ;
+type             = primitive | path | "*" , [ "mut" ] , type
+                 | "&" , [ "mut" ] , type | "&" , "[" , type , "]"
+                 | "[" , type , ";" , integer , "]" | "(" , ")" ;
+primitive        = "i32" | "i64" | "u8" | "usize" | "f64" | "bool"
+                 | "char" | "void" ;
+path             = identifier , { "::" , identifier } ;
+statement        = let-statement | return-statement | break-statement
+                 | continue-statement | while-statement | loop-statement
+                 | expression-statement ;
+while-statement  = "while" , expression , block ;
+loop-statement   = "loop" , block ;
+primary          = integer | float | boolean | character | path
+                 | "(" , expression , ")" | block | if-expression
+                 | match-expression | struct-expression ;
+if-expression    = "if" , expression , block , [ "else" , ( block | if-expression ) ] ;
+match-expression = "match" , expression , "{" ,
+                   match-arm , { "," , match-arm } , [ "," ] , "}" ;
+match-arm        = pattern , [ "if" , expression ] , "=>" , expression ;
+pattern          = "_" | literal | path | path , "(" , [ patterns ] , ")"
+                 | path , "{" , pattern-field , { "," , pattern-field } , "}"
+                 | pattern , "|" , pattern ;
+patterns         = pattern , { "," , pattern } , [ "," ] ;
+struct-expression = path , "{" , [ field-value , { "," , field-value } , [ "," ] ] , "}" ;
+field-value      = identifier , ":" , expression | identifier ;
+```
+
+The full lexer also recognizes decimal floating literals, character/string literals, `::`, `=>`, and `|`. Float and character lexical forms are decimal IEEE-754 `f64` and one Unicode scalar value respectively; escape syntax will be defined with their lexer implementation. `match` must cover every enum variant or include `_`. The parser will reject duplicate/unreachable arms as a semantic check, not a grammar check.
+

@@ -1,0 +1,14 @@
+fn add(x: i32, y: i32) -> i32 { x + y }
+fn twice(x: i32) -> i32 { x * 2 }
+fn guarded(flag: bool, divisor: i32) -> bool { flag || (10 / divisor > 1) }
+fn both(flag: bool, divisor: i32) -> bool { flag && (10 / divisor > 1) }
+fn floating(x: f64, y: f64) -> f64 { -x * y + x / y }
+fn steel_rem(x: f64, y: f64) -> f64 { x % y }
+fn byte_add(x: u8, y: u8) -> u8 { x + y }
+
+fn main() -> i32 {
+    let a = guarded(true, 0);
+    let b = both(false, 0);
+    let valid = a && !b;
+    add(twice(10), add(20, 2))
+}

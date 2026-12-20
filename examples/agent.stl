@@ -1,0 +1,18 @@
+enum Decision { Denied, Accepted(i32) }
+
+fn choose(input: i32, scores: &[i32]) -> Decision {
+    match input {
+        0 => Decision::Accepted(scores[0]),
+        1 => Decision::Accepted(scores[1]),
+        2 => Decision::Accepted(scores[2]),
+        _ => Decision::Denied,
+    }
+}
+
+fn main(input: i32) -> i32 {
+    let scores = [7, 21, 42];
+    match choose(input, &scores[..]) {
+        Decision::Accepted(n) => n,
+        Decision::Denied => -1,
+    }
+}

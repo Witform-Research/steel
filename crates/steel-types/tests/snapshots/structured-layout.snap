@@ -1,0 +1,4 @@
+size=24 align=8
+flag: bool offset=0
+value: i64 offset=8
+count: usize offset=16

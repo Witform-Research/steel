@@ -1,0 +1,11 @@
+fn add(x: i32, y: i32) -> i32 {
+    x + y
+}
+
+fn smaller(x: i32, y: i32) -> i32 {
+    if x < y { x } else { y }
+}
+
+fn score(x: i32, y: i32) -> i32 {
+    if x < y { x * 3 + y } else { x - y * 2 }
+}

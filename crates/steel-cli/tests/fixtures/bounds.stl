@@ -1,0 +1,5 @@
+fn read(values: &[i32], i: usize) -> i32 { values[i] }
+fn main() -> i32 {
+    let a = [12, 34, 56];
+    read(&a[1..2], 1)
+}

@@ -1,0 +1,10 @@
+// Two repeating signals of periods 3 and 5. Accumulate their dot product.
+fn main(samples: i32) -> i32 {
+    let mut i = 0;
+    let mut total = 0;
+    while i < samples {
+        total = total + (i % 3) * (i % 5);
+        i = i + 1;
+    }
+    total
+}

@@ -1,0 +1,30 @@
+[package]
+name = "steel-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+steel-ast = { workspace = true }
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-object = { workspace = true }
+target-lexicon = { workspace = true }
+wasm-encoder = { workspace = true }
+steel-hir = { workspace = true }
+steel-mir = { workspace = true }
+steel-span = { workspace = true }
+steel-types = { workspace = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "code_asm"] }
+
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
+
+[dev-dependencies]
+steel-parser = { path = "../steel-parser" }
+wasmparser = "0.264.0"
+

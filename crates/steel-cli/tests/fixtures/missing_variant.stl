@@ -1,0 +1,6 @@
+enum Token { End, Number(i32), Space }
+
+fn main() -> i32 {
+    let token = Token::Number(42);
+    match token { Token::End => 0 }
+}

@@ -1,0 +1,1 @@
+{"code":"E2025","col_end":36,"col_start":5,"file":"missing_variant.stl","line_end":5,"line_start":5,"message":"non-exhaustive match; missing variants: Number, Space","severity":"error","suggestion":null}

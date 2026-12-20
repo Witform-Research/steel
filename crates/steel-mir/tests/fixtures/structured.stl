@@ -1,0 +1,5 @@
+fn count() -> i32 {
+    let mut x = 0;
+    while x < 3 { x = x + 1; }
+    x
+}

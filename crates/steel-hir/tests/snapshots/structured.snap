@@ -1,0 +1,6 @@
+struct#0 P fields=1
+local#0 p mut=false
+expr#0 local#0
+expr#1 field expr#0.x
+expr#2 integer 1
+expr#3 assign expr#1 = expr#2

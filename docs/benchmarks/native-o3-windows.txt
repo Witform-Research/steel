@@ -1,0 +1,80 @@
+Native -O3, Windows x86-64, Intel Core i5-12450HX, logical CPU 2 (affinity mask 4).
+Each entry is the median of nine batches in ns/call. See ../performance.md.
+
+Run 1  node scripts/bench-suite.mjs
+win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+loop            n     steel_ns      rust_ns   grouped_ns    prefix_ns   matched_ns
+cycle4          4         1.54         2.18         2.83         1.70         1.72
+cycle4         64         1.59         6.09         3.06         1.67         1.40
+cycle4       4096         1.62       242.82         2.89         1.66         1.37
+cycle4      65536         1.56      4083.59         2.86         1.78         1.37
+mixed           4         2.40         7.22         7.32         6.68         2.65
+mixed          64         2.38        57.59        21.53         5.98         2.13
+mixed        4096         2.44      4450.39        21.80         5.35         2.13
+mixed       65536         2.51     62553.12        25.50         6.42         2.59
+feedback        4         2.81         2.56         2.65         2.71         2.19
+feedback       64         3.08        25.82         5.02         3.18         2.44
+feedback     4096         4.13      2781.84         8.66         3.31         2.81
+feedback    65536         3.80     46326.56        12.05         3.58         3.15
+branch          4         3.12         4.62            -            -         2.39
+branch         64        44.17        45.45            -            -        29.93
+branch       4096      2209.18      2427.54            -            -      2361.82
+branch      65536     35765.62     39750.00            -            -     43471.88
+
+Run 1  node scripts/bench-simd.mjs
+win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+kernel       length       Steel-O2       Steel-O3        Rust-O3   ns/call
+sum               3           3.29           3.44           2.64
+sum              16           9.46           2.75           2.50
+sum             127          54.72           8.79          10.50
+sum            4096        1510.11         129.89         170.57
+sum           65536       21710.94        3679.30        4133.69
+dot               3           4.03           3.46           3.96
+dot              16          10.95           4.40           4.31
+dot             127          80.18          22.07          22.32
+dot            4096        2150.00         638.18         651.88
+dot           65536       33031.25       10742.19       10898.83
+positive          3           4.17           3.45           2.28
+positive         16          13.46           3.26           2.37
+positive        127         120.05          10.46          10.26
+positive       4096        2902.05         257.69         264.86
+positive      65536       47756.25        3939.06        4121.09
+
+Run 2  node scripts/bench-suite.mjs
+win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+loop            n     steel_ns      rust_ns   grouped_ns    prefix_ns   matched_ns
+cycle4          4         1.62         2.07         3.06         1.75         1.44
+cycle4         64         1.61         6.11         3.31         1.69         1.47
+cycle4       4096         1.50       280.83         2.93         1.65         1.37
+cycle4      65536         1.49      4591.70         2.89         1.63         1.38
+mixed           4         2.30         6.62         6.91         6.58         2.07
+mixed          64         2.40        58.52        21.03         6.09         2.06
+mixed        4096         2.29      3401.17        21.10         5.28         2.07
+mixed       65536         2.29     57192.19        20.95         5.08         2.01
+feedback        4         2.64         2.34         2.59         2.53         2.16
+feedback       64         3.03        25.24         4.70         3.15         2.57
+feedback     4096         3.39      2891.41         8.69         3.32         3.29
+feedback    65536         3.89     44968.75        11.94         3.62         3.23
+branch          4         3.19         4.52            -            -         2.34
+branch         64        33.65        45.09            -            -        34.62
+branch       4096      2186.72      2411.04            -            -      2284.77
+branch      65536     35743.75     38317.19            -            -     43612.50
+
+Run 2  node scripts/bench-simd.mjs
+win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+kernel       length       Steel-O2       Steel-O3        Rust-O3   ns/call
+sum               3           3.27           3.61           2.72
+sum              16           9.10           2.77           2.39
+sum             127          54.33           7.42          10.78
+sum            4096        1577.29         135.18         150.03
+sum           65536       21555.47        3499.51        3900.20
+dot               3           4.56           3.36           3.88
+dot              16          10.94           4.67           4.42
+dot             127          78.08          20.71          20.60
+dot            4096        2168.85         665.06         650.00
+dot           65536       35195.31       10554.69       10240.62
+positive          3           3.70           3.42           2.99
+positive         16          13.39           3.23           2.93
+positive        127          89.15          11.34          10.26
+positive       4096        2888.18         257.71         263.67
+positive      65536       47662.50        3975.39        4099.80

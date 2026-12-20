@@ -1,0 +1,50 @@
+Windows x86-64, MSVC, Node 24.16.0
+node scripts/bench-suite.mjs
+Run 1
+win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+loop            n     steel_ns      rust_ns   grouped_rust_ns
+cycle4          4        15.85         5.39         5.57
+cycle4         64        15.83        11.77         5.59
+cycle4       4096        15.83       408.33         5.57
+cycle4      65536        15.82      6109.57         6.28
+mixed           4        27.37        13.59        15.45
+mixed          64        60.53       128.05        47.13
+mixed        4096        61.50      7978.52        47.14
+mixed       65536        60.72    128787.50        47.77
+feedback        4        15.15         5.09         5.02
+feedback       64        21.62        43.23        10.98
+feedback     4096        30.09      2972.27        19.62
+feedback    65536        37.89     43092.19        25.89
+branch          4        15.02        10.80
+branch         64       159.22        89.12
+branch       4096      8934.77      5281.05
+branch      65536    146531.25     84271.88
+
+Run 2
+win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+loop            n     steel_ns      rust_ns   grouped_rust_ns
+cycle4          4        19.07         6.39         8.27
+cycle4         64        20.32        13.15         8.27
+cycle4       4096        20.22       404.00         7.20
+cycle4      65536        21.08      9288.09         7.01
+mixed           4        32.75        13.21        20.08
+mixed          64        62.19       193.75        54.57
+mixed        4096        60.34     12889.84        46.84
+mixed       65536        65.68    172831.25        73.42
+feedback        4        15.88         6.60         6.28
+feedback       64        21.37        53.14        13.16
+feedback     4096        35.49      3022.07        23.70
+feedback    65536        49.87     55734.38        29.11
+branch          4        23.84        12.12
+branch         64       331.25       102.45
+branch       4096      9207.81      6542.58
+branch      65536    252056.25    216587.50
+
+node scripts/bench-native.mjs target/before-reductions.exe
+win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+{"compiler":"steel","object_median_ms":53.124700000000075,"samples":[50.09280000000035,52.05320000000006,52.813199999999824,53.124700000000075,54.016200000000026,54.07010000000014,55.73790000000008]}
+{"compiler":"rust","object_median_ms":142.73649999999998,"samples":[136.8523,138.3003000000001,139.4357000000001,142.73649999999998,151.29149999999981,152.5848000000001,154.26409999999987]}
+{"compiler":"baseline","object_median_ms":56.1414000000002,"samples":[49.71629999999982,53.91559999999981,54.136900000000196,56.1414000000002,57.0163,72.04700000000003,74.23070000000007]}
+steel execution ns/call median=15 samples=[15, 15, 15, 15, 15, 15, 15, 15, 15] checksum=142573568
+rust execution ns/call median=400 samples=[394, 397, 398, 400, 400, 416, 453, 587, 731] checksum=142573568
+baseline execution ns/call median=4464 samples=[4156, 4159, 4193, 4354, 4464, 4669, 4697, 4791, 5036] checksum=142573568

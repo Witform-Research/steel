@@ -1,0 +1,23 @@
+struct Position { offset: usize, value: i32 }
+enum Token { End, Number(i32), Located(Position) }
+
+fn lex(n: i32) -> Token {
+    match n {
+        0 => Token::End,
+        1 => Token::Located(Position { offset: 3, value: 2 }),
+        value => Token::Number(value),
+    }
+}
+
+fn read(token: Token) -> i32 {
+    match token {
+        Token::Located(p) => p.value,
+        Token::End => 0,
+        Token::Number(n) => n,
+    }
+}
+
+fn main() -> i32 {
+    let tokens = [lex(0), lex(1), lex(40)];
+    read(tokens[0]) + read(tokens[1]) + read(tokens[2])
+}
