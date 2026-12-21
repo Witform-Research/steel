@@ -4,6 +4,7 @@
 use super::{Action, Id, Limit, Node, Op, Plan};
 use iced_x86::{IcedError, code_asm::*};
 
+mod mixed;
 mod periodic;
 mod vector;
 

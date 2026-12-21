@@ -13,6 +13,8 @@ use steel_types::{PointerWidth, StructLayout, Type, TypedHir};
 
 mod aggregates;
 mod bounds;
+mod inline;
+pub use inline::inline_small_calls;
 mod promote;
 mod reductions;
 pub mod shadow_stack;
@@ -2655,6 +2657,70 @@ mod tests {
         let hir = lower_hir(&ast, &interner).unwrap();
         let typed = check(hir, &interner).unwrap();
         (lower(&typed).unwrap(), interner)
+    }
+
+    fn call_count(f: &MirFunction) -> usize {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, Instruction::Call { .. }))
+            .count()
+    }
+
+    #[test]
+    fn inlining_renames_joins_reuses_evaluated_arguments_and_folds_constants() {
+        let (mut p, _) = lower_source(
+            "fn square(x:i32)->i32{x*x}
+            fn choose(a:i32,b:i32)->i32{if a>b{return a;} b}
+            fn divide(a:i32,b:i32)->i32{a/b}
+            fn f(x:i32,y:i32)->i32{choose(square(divide(x,y)),choose(y,x))}
+            fn g()->i32{square(square(3))}",
+        );
+        simplify(&mut p);
+        assert_eq!(inline_small_calls(&mut p).unwrap(), 5);
+        verify(&p).unwrap();
+        assert_eq!(call_count(&p.functions[3]), 1);
+        assert_eq!(call_count(&p.functions[4]), 0);
+        let g = &p.functions[4].blocks[0];
+        assert!(matches!(
+            g.instructions.last(),
+            Some(Instruction::Constant {
+                value: Constant::Integer(81),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn recursion_guards_and_mutation_are_not_inlined() {
+        let (mut p, _) = lower_source(
+            "fn mutual(x:i32)->i32{other(x)}
+            fn other(x:i32)->i32{mutual(x)}
+            fn recurse(x:i32)->i32{if x==0{0}else{recurse(x-1)}}
+            fn writer(x:&mut i32)->i32{*x=9;*x}
+            fn rem(a:i32,b:i32)->i32{a%b}
+            fn copy(a:&[i32])->i32{a[0]}
+            fn use_all(v:&[i32],z:&mut i32)->i32{writer(z)+rem(copy(v),recurse(1))+other(7)}",
+        );
+        simplify(&mut p);
+        let original = p.clone();
+        assert_eq!(inline_small_calls(&mut p).unwrap(), 0);
+        assert_eq!(p, original);
+    }
+
+    #[test]
+    fn inlining_bounds_code_growth_and_rejects_bad_ids() {
+        let calls = "x=step(x);".repeat(80);
+        let (mut p, _) = lower_source(&format!(
+            "fn step(x:i32)->i32{{x+1}}
+            fn f()->i32{{let mut x=0;{calls}x}}"
+        ));
+        simplify(&mut p);
+        let count = inline_small_calls(&mut p).unwrap();
+        assert!((1..80).contains(&count));
+        assert_eq!(call_count(&p.functions[1]), 80 - count);
+        p.functions[0].blocks[0].terminator = Terminator::Return(Some(ValueId(u32::MAX)));
+        assert!(inline_small_calls(&mut p).is_err());
     }
 
     #[test]

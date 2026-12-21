@@ -26,7 +26,7 @@ The release build includes `steel-verify`. The runner requires this independent 
 
 ## Performance
 
-On x86-64, native `-O3` can vectorize checked `i32` slice reductions and replace pure conditional updates with selects. Optimized builds also combine repeating sums and affine recurrences. Other patterns keep the regular compiler path. The restricted agent profile continues to run in metered WebAssembly.
+Native `-O3` inlines small pure integer helpers. On x86-64 it can vectorize checked `i32` slice reductions, including [squared differences, deviations and weighted sums](examples/kernels.stl). Optimized builds also combine repeating sums and affine recurrences. Other patterns keep the regular compiler path. The restricted agent profile continues to run in metered WebAssembly.
 
 Build and compare the [slice examples](examples/simd.stl) and periodic loops against optimized Rust, including controls with the same mathematical transformations.
 
@@ -41,10 +41,11 @@ On Windows and Linux x86-64 the default `--cpu=generic` keeps the 128-bit baseli
 ```sh
 target/release/stl build examples/simd.stl -O3 --cpu=native --emit=obj -o simd.o
 node scripts/bench-report.mjs --avx2
-node scripts/bench-report.mjs docs/benchmarks/avx2-windows.txt
+node scripts/bench-report.mjs docs/benchmarks/inline1-windows.txt
+node scripts/bench-kernels.mjs --avx2
 ```
 
-The AVX2 benchmarks also enable AVX2 for Rust. See [measurements and limitations](docs/performance.md) for timings, short [leaf functions](examples/small.stl) and the cases Rust wins.
+The 40-case report enables AVX2 for both Steel and Rust. The separate kernel benchmark compares two Steel builds. See [measurements and limitations](docs/performance.md) for timings, short [leaf functions](examples/small.stl) and the cases Rust wins.
 
 One example sums the product of two repeating signals. A billion requested samples produce `1999999997`. The optimizer evaluates only one 15-element period. The host requires zero bytes of shadow stack.
 

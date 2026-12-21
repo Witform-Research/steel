@@ -64,15 +64,23 @@ impl Term {
         self,
         a: &mut CodeAssembler,
         base: AsmRegister64,
-        disp: i32,
+        disp: Option<i32>,
         sum: AsmRegisterYmm,
     ) -> Encoded<()> {
-        let src = ymmword_ptr(base + r9 * 4 + disp);
+        let address = |base: AsmRegister64| match disp {
+            Some(d) => ymmword_ptr(base + d),
+            None => ymmword_ptr(base + r9 * 4),
+        };
+        let src = address(base);
         match self {
             Self::Read => return a.vpaddd(sum, sum, src),
             Self::Product(other) => {
                 a.vmovdqu(ymm4, src)?;
-                a.vpmulld(ymm4, ymm4, ymmword_ptr(other + r9 * 4 + disp))?;
+                if other == base {
+                    a.vpmulld(ymm4, ymm4, ymm4)?;
+                } else {
+                    a.vpmulld(ymm4, ymm4, address(other))?;
+                }
             }
             Self::Positive => a.vpmaxsd(ymm4, ymm5, src)?,
             Self::Negative => a.vpminsd(ymm4, ymm5, src)?,
@@ -82,21 +90,41 @@ impl Term {
 }
 
 pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> Encoded<bool> {
-    let Some((first, term)) = classify(p, id) else {
-        return Ok(false);
-    };
-    let Some(Node::Const(initial)) = p.initial.and_then(|i| p.nodes.get(i)) else {
-        return Ok(false);
-    };
     if p.checked.iter().any(|&i| i >= INPUT.len()) {
         return Ok(false);
     }
-    let base = INPUT[first];
+    let initial = p.initial.and_then(|i| p.nodes.get(i));
+    let simple = classify(p, id)
+        .zip(initial)
+        .and_then(|((i, op), init)| match init {
+            Node::Const(n) => Some((INPUT[i], op, *n)),
+            _ => None,
+        });
+    // Capture invariant scalar arguments before reusing ABI registers for
+    // the limit and index. Both paths share exactly the same guards.
+    let mixed = if simple.is_none() {
+        let Some(kernel) = mixed::Kernel::schedule(p, id) else {
+            return Ok(false);
+        };
+        kernel.setup(a)?;
+        match initial {
+            Some(Node::Const(n)) => a.mov(r11d, *n)?,
+            Some(Node::Arg(i)) if *i < INT.len() => a.mov(r11d, INT[*i])?,
+            _ => return Ok(false),
+        }
+        Some(kernel)
+    } else {
+        None
+    };
     let mut trap = a.create_label();
     let mut guard = false;
     match p.limit {
         Some(Limit::Len(i)) if i < INPUT.len() => a.mov(r8, qword_ptr(INPUT[i] + 8))?,
         Some(Limit::Arg(i)) if i < INPUT.len() => a.mov(r8, INPUT[i])?,
+        #[cfg(windows)]
+        Some(Limit::Arg(2)) => {}
+        #[cfg(not(windows))]
+        Some(Limit::Arg(2)) => a.mov(r8, rdx)?,
         Some(Limit::Fixed(n)) => a.mov(r8d, n)?,
         _ => return Ok(false),
     }
@@ -113,6 +141,17 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
         a.mov(INPUT[i], qword_ptr(INPUT[i]))?;
     }
 
+    if let Some(kernel) = mixed {
+        kernel.emit(a, subtract)?;
+        if guard {
+            a.set_label(&mut trap)?;
+            a.ud2()?;
+        }
+        return Ok(true);
+    }
+    let Some((base, term, initial)) = simple else {
+        return Ok(false);
+    };
     let mut scalar = a.create_label();
     let mut vectors = a.create_label();
     let mut setup = a.create_label();
@@ -120,7 +159,7 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     let mut batch = a.create_label();
     let mut group = a.create_label();
     let mut reduce = a.create_label();
-    let mut tail = a.create_label();
+    // The tail is shorter than one vector.
     let mut finish = a.create_label();
 
     a.xor(r9d, r9d)?;
@@ -131,7 +170,7 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     if matches!(term, Term::Positive | Term::Negative) {
         a.vpxor(ymm5, ymm5, ymm5)?;
     }
-    a.cmp(r8, 32)?;
+    a.cmp(r8, 64)?;
     a.jb(vectors)?;
     // For large inputs align the first stream without ever rounding an
     // address down. Count only the first k lanes of a valid 8-element load.
@@ -141,38 +180,67 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     a.neg(r10d)?;
     a.and(r10d, 31)?;
     a.je(setup)?;
-    term.accumulate(a, base, 0, ymm0)?;
+    term.accumulate(a, base, None, ymm0)?;
     a.mov(r9d, r10d)?;
     a.shr(r9d, 2)?;
     a.vmovd(xmm4, r9d)?;
     a.vpbroadcastd(ymm4, xmm4)?;
     a.vpcmpgtd(ymm4, ymm4, ymmword_ptr(lane_numbers))?;
     a.vpand(ymm0, ymm0, ymm4)?;
+    // Consume only the counted prefix. Move each distinct stream once.
+    a.lea(base, ptr(base + r9 * 4))?;
+    if let Term::Product(other) = term
+        && other != base
+    {
+        a.lea(other, ptr(other + r9 * 4))?;
+    }
+    a.sub(r8, r9)?;
+    a.xor(r9d, r9d)?;
     a.set_label(&mut setup)?;
-    a.lea(r10, ptr(r8 - 32))?;
+    // One iteration consumes four 64-byte cache lines from each stream.
+    // A cursor at the midpoint keeps all eight displacements in signed
+    // byte range. The large path starts with >=64 elements (>=249 after
+    // peeling). Only enter it for floor(remaining / 64) full batches.
+    a.mov(r10, r8)?;
+    a.shr(r10, 6)?;
+    a.and(r8d, 63)?;
     for sum in [ymm1, ymm2, ymm3] {
         a.vpxor(sum, sum, sum)?;
     }
     a.set_label(&mut batch)?;
-    for (j, sum) in [ymm0, ymm1, ymm2, ymm3].into_iter().enumerate() {
-        term.accumulate(a, base, 32 * j as i32, sum)?;
+    let advance = |a: &mut CodeAssembler| -> Encoded<()> {
+        a.sub(base, -128)?;
+        if let Term::Product(other) = term
+            && other != base
+        {
+            a.sub(other, -128)?;
+        }
+        Ok(())
+    };
+    advance(a)?;
+    for (j, sum) in [ymm0, ymm1, ymm2, ymm3]
+        .into_iter()
+        .cycle()
+        .take(8)
+        .enumerate()
+    {
+        term.accumulate(a, base, Some(32 * j as i32 - 128), sum)?;
     }
-    a.add(r9, 32)?;
-    a.cmp(r9, r10)?;
-    a.jbe(batch)?;
+    advance(a)?;
+    a.dec(r10)?;
+    a.jne(batch)?;
     a.vpaddd(ymm0, ymm0, ymm1)?;
     a.vpaddd(ymm2, ymm2, ymm3)?;
     a.vpaddd(ymm0, ymm0, ymm2)?;
-    // r10 is the last legal start, so the subtraction cannot wrap.
     a.set_label(&mut vectors)?;
-    a.lea(r10, ptr(r8 - 8))?;
-    a.cmp(r9, r10)?;
-    a.ja(reduce)?;
+    a.mov(r10, r8)?;
+    a.and(r10, -8)?;
+    a.je(reduce)?;
     a.set_label(&mut group)?;
-    term.accumulate(a, base, 0, ymm0)?;
+    term.accumulate(a, base, None, ymm0)?;
     a.add(r9, 8)?;
     a.cmp(r9, r10)?;
-    a.jbe(group)?;
+    a.jb(group)?;
 
     a.set_label(&mut reduce)?;
     a.vextracti128(xmm1, ymm0, 1)?;
@@ -185,40 +253,48 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     a.vzeroupper()?;
 
     a.set_label(&mut scalar)?;
-    a.cmp(r9, r8)?;
+    a.sub(r8, r9)?;
     a.je(finish)?;
     if matches!(term, Term::Positive | Term::Negative) {
         a.xor(r10d, r10d)?;
     }
-    a.set_label(&mut tail)?;
-    let src = dword_ptr(base + r9 * 4);
-    if matches!(term, Term::Read) {
-        a.add(eax, src)?;
-    } else {
-        a.mov(r11d, src)?;
+    // r8 is now the exact remainder in 1..=7. Unroll these guarded
+    // scalar loads to remove a backward branch on very short slices.
+    for k in 0..7 {
+        let src = dword_ptr(base + r9 * 4 + 4 * k);
         match term {
-            Term::Product(other) => a.imul_2(r11d, dword_ptr(other + r9 * 4))?,
-            Term::Positive => {
-                a.test(r11d, r11d)?;
-                a.cmovs(r11d, r10d)?;
+            Term::Read => a.add(eax, src)?,
+            Term::Product(other) => {
+                a.mov(r11d, src)?;
+                if base == other {
+                    a.imul_2(r11d, r11d)?;
+                } else {
+                    a.imul_2(r11d, dword_ptr(other + r9 * 4 + 4 * k))?;
+                }
+                a.add(eax, r11d)?;
             }
-            Term::Negative => {
+            Term::Positive | Term::Negative => {
+                a.mov(r11d, src)?;
                 a.test(r11d, r11d)?;
-                a.cmovns(r11d, r10d)?;
+                if matches!(term, Term::Positive) {
+                    a.cmovs(r11d, r10d)?;
+                } else {
+                    a.cmovns(r11d, r10d)?;
+                }
+                a.add(eax, r11d)?;
             }
-            Term::Read => {}
         }
-        a.add(eax, r11d)?;
+        if k != 6 {
+            a.dec(r8d)?;
+            a.je(finish)?;
+        }
     }
-    a.inc(r9)?;
-    a.cmp(r9, r8)?;
-    a.jb(tail)?;
     a.set_label(&mut finish)?;
     if subtract {
         a.neg(eax)?;
     }
-    if *initial != 0 {
-        a.add(eax, *initial)?;
+    if initial != 0 {
+        a.add(eax, initial)?;
     }
     a.ret()?;
     if guard {

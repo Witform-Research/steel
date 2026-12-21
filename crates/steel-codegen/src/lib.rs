@@ -248,7 +248,7 @@ fn compile_with_profile(
         if options.target == Target::Native && options.opt_level == OptimizationLevel::O3 {
             // Plans consume verified, canonical SSA before the portable reduction
             // pass adds its own loop counters and control flow.
-            verify(&optimized)?;
+            steel_mir::inline_small_calls(&mut optimized)?;
             plans = native::plans(&optimized);
         }
         steel_mir::summarize_reductions(&mut optimized);

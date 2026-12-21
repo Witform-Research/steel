@@ -74,6 +74,66 @@ fn leaf_templates_use_volatile_registers_and_check_the_second_slice_first() {
 }
 
 #[test]
+fn inlining_exposes_vector_expressions_and_preserves_bounds() {
+    let mut p = program(include_str!("../../../../../examples/kernels.stl"));
+    assert!(analyze(&p.functions[2]).is_none());
+    assert!(analyze(&p.functions[4]).is_none());
+    assert_eq!(steel_mir::inline_small_calls(&mut p).unwrap(), 3);
+    for i in [2, 4, 5] {
+        let f = &p.functions[i];
+        let plan = analyze(f).unwrap();
+        assert!(matches!(plan.action, Action::Vector { .. }));
+        assert!(
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .all(|i| !matches!(i, Instruction::Call { .. }))
+        );
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(windows, target_os = "linux")
+        ))]
+        {
+            use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+            let code = plan.leaf(true, f.span).unwrap().unwrap();
+            let instructions = Decoder::new(64, &code, DecoderOptions::NONE)
+                .into_iter()
+                .map(|inst| inst.mnemonic())
+                .collect::<Vec<_>>();
+            assert!(instructions.contains(&if i == 4 {
+                Mnemonic::Vpblendvb
+            } else {
+                Mnemonic::Vpmulld
+            }));
+            assert!(!instructions.contains(&Mnemonic::Call));
+            assert!(instructions.contains(&Mnemonic::Vzeroupper));
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn exhausted_avx_registers_and_conditional_loads_keep_the_fallback() {
+    let mut p = program(
+        "fn large(a:&[i32])->i32{
+          let mut i:usize=0;let mut x=0;
+          while i<a.len(){let v=a[i];x=x+((v+1)*(v+2)+(v+3)*(v+4));i=i+1;}x}
+        fn get(a:&[i32])->i32{a[0]}
+        fn use_if(x:i32,a:&[i32])->i32{if x>0{get(a)}else{x}}",
+    );
+    assert_eq!(steel_mir::inline_small_calls(&mut p).unwrap(), 0);
+    let plan = analyze(&p.functions[0]).unwrap();
+    assert!(matches!(plan.action, Action::Vector { .. }));
+    assert!(plan.leaf(true, p.functions[0].span).unwrap().is_none());
+    assert!(analyze(&p.functions[2]).is_none());
+}
+
+#[test]
 fn recurrence_windows_match_binary_composition() {
     for factor in [0i32, 1, -1, 2, 6, 81, 625, i32::MIN, i32::MAX] {
         let table = emit::coefficients(factor);

@@ -17,7 +17,55 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
-## AVX2 and register-only functions on Windows x86-64
+## Inlining, cache use and vector expressions on Windows x86-64
+
+The [original matrix](../scripts/bench-report.mjs) still compares 40 cases from ten functions. The compiler was built in release mode. Each run used the same Intel Core i5-12450HX logical CPU 2, Steel `-O3 --cpu=avx2`, rustc 1.99.0 with `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`, and the same input sizes, reference functions and timings. For periodic loops the comparator is Rust with the matched mathematical formulas. Each comparison is the median of three percentages, one per round, computed from the reported medians of nine batches. A tie indicates equal medians at the precision recorded in the log.
+
+| Run | Lower Steel median | Lower Rust median | Tied | Steel lower in all three rounds |
+| --- | ---: | ---: | ---: | ---: |
+| [Pre-change build](benchmarks/before-inline-windows.txt) | 29 | 11 | 0 | 18 |
+| [Updated build](benchmarks/inline1-windows.txt) | 32 | 6 | 2 | 21 |
+| [Independent repeat](benchmarks/inline2-windows.txt) | 31 | 9 | 0 | 25 |
+
+Steel had the lower median in 29 of the same cases in both final runs. It won all six rounds in 17 cases, including all 15 slice cases at the default offsets. Rust won both medians for the aligned length-65536 sum, aligned length-4096 dot product and all three tiny functions. Disassembly of the two Windows objects showed identical code bytes for `add` and `smaller`. These are indirect calls from a separate driver. Neither compiler can inline them into that driver. Layout, CPU frequency and timing noise affect such short measurements. No result guarantees a speed ratio across machines or applications.
+
+| 4096 elements or iterations | Time saved by Steel, first run | Repeat |
+| --- | ---: | ---: |
+| Sum, shifted input | 28.2% | 27.8% |
+| Dot product, shifted inputs | 7.9% | 12.1% |
+| Positive sum, shifted input | 19.5% | 22.3% |
+| Sum, aligned input | 3.7% | 4.7% |
+| Dot product, aligned inputs | −0.8% | −8.5% |
+| Positive sum, aligned input | 1.1% | 1.4% |
+| Period-four sum | 0.0% | −0.2% |
+| Mixed periods | 0.5% | 1.1% |
+| Affine recurrence | 9.2% | 7.0% |
+| Ordered branches | 11.4% | 15.9% |
+
+The specialized AVX2 path advances in contiguous 256-byte batches, reuses a shared input when squaring, and unrolls the last zero to seven guarded elements. Small periodic sums can pack signed coefficients into 4- or 8-byte rows. The new [expression scheduler](ir-spec.md#avx2-reductions-and-register-use) shares common subexpressions and falls back when the register budget is exhausted. There were no hardware cache counter measurements. These are end-to-end kernel times and do not isolate cache misses.
+
+### Calls inside a loop
+
+The [additional suite](../scripts/bench-kernels.mjs) checks three [Steel kernels](../examples/kernels.stl) outside the 40 cases. It compares both builds against wrapping scalar reference calculations for 324 lengths, eight offsets and five parameter values. The two binaries run in the same driver. The squared-distance loop calls a helper that calls another helper. Deviation uses a conditional helper and the weighted reduction tests an invariant argument without a helper.
+
+| 4096 elements, ns per call | Earlier Steel -O3 | Updated Steel -O3 |
+| --- | ---: | ---: |
+| Squared distance | 47524.22 | 1182.79 |
+| Sum of deviations | 10638.09 | 933.91 |
+| Weighted reduction | 2077.69 | 669.87 |
+
+The [kernel measurements](benchmarks/inline-kernels-windows.txt) include sizes from 17 through 4194304. At the largest size the weighted reduction took 2.45 ms versus 2.87 ms for the prior build. Results include inlining and vectorization together. The previous executable was saved locally before editing. The default kernel command compares the current `-O2` and `-O3` instead. An earlier compiler that supports `--cpu` can be supplied with `--previous=path/to/stl`.
+
+```sh
+node scripts/bench-kernels.mjs --avx2
+node scripts/bench-kernels.mjs
+node scripts/bench-report.mjs docs/benchmarks/inline1-windows.txt
+node scripts/bench-report.mjs docs/benchmarks/inline2-windows.txt
+```
+
+## Earlier AVX2 and register-only functions on Windows x86-64
+
+The following results predate automatic inlining and the current AVX2 loop layout.
 
 Steel took less time in **28 of 40 median comparisons**. It was faster in all three rounds in 22 cases. Rust was faster by median in the other 12. The matrix counts individual input sizes and alignments of ten small kernels, so it cannot predict performance on a new application.
 

@@ -1,0 +1,41 @@
+fn square(x: i32) -> i32 {
+    x * x
+}
+
+fn squared_difference(x: i32, y: i32) -> i32 {
+    square(x - y)
+}
+
+fn distance(a: &[i32], b: &[i32]) -> i32 {
+    let mut total = 0;
+    let mut i: usize = 0;
+    while i < a.len() {
+        total = total + squared_difference(a[i], b[i]);
+        i = i + 1;
+    }
+    total
+}
+
+fn deviation(x: i32, center: i32) -> i32 {
+    if x >= center { x - center } else { center - x }
+}
+
+fn deviations(a: &[i32], center: i32) -> i32 {
+    let mut total = 0;
+    let mut i: usize = 0;
+    while i < a.len() {
+        total = total + deviation(a[i], center);
+        i = i + 1;
+    }
+    total
+}
+
+fn weighted(a: &[i32], b: &[i32], gain: i32) -> i32 {
+    let mut total = gain;
+    let mut i: usize = 0;
+    while i < a.len() {
+        total = total - (a[i] * gain + b[i]);
+        i = i + 1;
+    }
+    total
+}

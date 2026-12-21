@@ -1,0 +1,238 @@
+//! AVX2 for independent integer expression trees. Schedule the shared DAG
+//! once, then reuse it for pairs of vectors, one final vector and scalar
+//! loads. Never widen a tail load or issue a speculative slice read.
+use super::*;
+
+#[derive(Clone, Copy)]
+struct Reg(usize);
+impl Reg {
+    fn wide(self) -> AsmRegisterYmm {
+        [ymm2, ymm3, ymm4, ymm5][self.0]
+    }
+    fn low(self) -> AsmRegisterXmm {
+        [xmm2, xmm3, xmm4, xmm5][self.0]
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Calc {
+    Add,
+    Sub,
+    Mul,
+    Gt,
+    Eq,
+}
+
+enum Step {
+    Read(AsmRegister64),
+    Binary(Calc, Reg, Reg),
+    Blend { mask: Reg, yes: Reg, no: Reg },
+}
+
+pub(super) struct Kernel {
+    constants: Vec<(Reg, i32)>,
+    arguments: Vec<(Reg, AsmRegister32)>,
+    steps: Vec<(Reg, Step)>,
+    output: Reg,
+}
+
+impl Kernel {
+    pub(super) fn schedule(plan: &Plan, root: Id) -> Option<Self> {
+        let nodes = plan.nodes.get(..=root)?;
+        // IDs are in definition order. Descending traversal finds the
+        // latest use of each live node, ignoring dead arms and assignments.
+        let mut last = vec![None; nodes.len()];
+        last[root] = Some(usize::MAX);
+        for (i, node) in nodes.iter().enumerate().rev() {
+            if last[i].is_none() {
+                continue;
+            }
+            let mut depend = |id: Id| {
+                last[id].get_or_insert(i);
+            };
+            match *node {
+                Node::Binary(_, l, r) => {
+                    depend(l);
+                    depend(r);
+                }
+                Node::Select(c, t, f) => {
+                    depend(c);
+                    depend(t);
+                    depend(f);
+                }
+                Node::Read(s) if s < INPUT.len() && plan.checked.contains(&s) => {}
+                Node::Arg(i) if i < INT.len() => {}
+                Node::Const(_) => {}
+                _ => return None,
+            }
+        }
+        let mut constants = vec![];
+        let mut arguments = vec![];
+        let mut regs = vec![None; nodes.len()];
+        let mut occupied = [None; 4];
+        for (i, node) in nodes.iter().enumerate() {
+            if last[i].is_none() || !matches!(node, Node::Arg(_) | Node::Const(_)) {
+                continue;
+            }
+            let reg = Reg(occupied.iter().position(Option::is_none)?);
+            regs[i] = Some(reg);
+            occupied[reg.0] = Some(usize::MAX);
+            match *node {
+                Node::Arg(j) => arguments.push((reg, INT[j])),
+                Node::Const(n) => constants.push((reg, n)),
+                _ => return None,
+            }
+        }
+        let mut steps = vec![];
+        for (i, node) in nodes.iter().enumerate() {
+            let Some(end) = last[i] else { continue };
+            if regs[i].is_some() {
+                continue;
+            }
+            if steps.len() >= 16 {
+                return None;
+            }
+            let step = match *node {
+                Node::Read(j) => Step::Read(INPUT[j]),
+                Node::Binary(op, l, r) => {
+                    // Negated predicates are implemented by reversing the
+                    // blend, so the mask itself is always EQ or signed GT.
+                    let (l, r) = (regs[l]?, regs[r]?);
+                    match op {
+                        Op::Add => Step::Binary(Calc::Add, l, r),
+                        Op::Subtract => Step::Binary(Calc::Sub, l, r),
+                        Op::Multiply => Step::Binary(Calc::Mul, l, r),
+                        Op::Greater | Op::LessEqual => Step::Binary(Calc::Gt, l, r),
+                        Op::Less | Op::GreaterEqual => Step::Binary(Calc::Gt, r, l),
+                        Op::Equal | Op::NotEqual => Step::Binary(Calc::Eq, l, r),
+                        _ => return None,
+                    }
+                }
+                Node::Select(c, t, f) => {
+                    let Node::Binary(op, ..) = nodes[c] else {
+                        return None;
+                    };
+                    let (t, f) = if matches!(op, Op::LessEqual | Op::GreaterEqual | Op::NotEqual) {
+                        (f, t)
+                    } else {
+                        (t, f)
+                    };
+                    Step::Blend {
+                        mask: regs[c]?,
+                        yes: regs[t]?,
+                        no: regs[f]?,
+                    }
+                }
+                _ => return None,
+            };
+            // VEX reads all operands before writing the result. Reuse a
+            // register at its last use. Exhaustion falls back to Cranelift.
+            let reg = Reg(occupied
+                .iter()
+                .position(|until| until.is_none_or(|u| u <= i))?);
+            regs[i] = Some(reg);
+            occupied[reg.0] = Some(end);
+            steps.push((reg, step));
+        }
+        Some(Self {
+            constants,
+            arguments,
+            steps,
+            output: regs[root]?,
+        })
+    }
+
+    pub(super) fn setup(&self, a: &mut CodeAssembler) -> Encoded<()> {
+        for &(out, source) in &self.arguments {
+            a.vmovd(out.low(), source)?;
+            a.vpbroadcastd(out.wide(), out.low())?;
+        }
+        for &(out, value) in &self.constants {
+            if value == 0 {
+                a.vpxor(out.wide(), out.wide(), out.wide())?;
+            } else {
+                a.mov(eax, value)?;
+                a.vmovd(out.low(), eax)?;
+                a.vpbroadcastd(out.wide(), out.low())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&self, a: &mut CodeAssembler, disp: i32, scalar: bool) -> Encoded<()> {
+        for (dest, step) in &self.steps {
+            let out = dest.wide();
+            match *step {
+                Step::Read(base) if scalar => a.vmovd(dest.low(), dword_ptr(base + r9 * 4))?,
+                Step::Read(base) => a.vmovdqu(out, ymmword_ptr(base + r9 * 4 + disp))?,
+                Step::Binary(op, l, r) => {
+                    let (l, r) = (l.wide(), r.wide());
+                    match op {
+                        Calc::Add => a.vpaddd(out, l, r)?,
+                        Calc::Sub => a.vpsubd(out, l, r)?,
+                        Calc::Mul => a.vpmulld(out, l, r)?,
+                        Calc::Gt => a.vpcmpgtd(out, l, r)?,
+                        Calc::Eq => a.vpcmpeqd(out, l, r)?,
+                    }
+                }
+                Step::Blend { mask, yes, no } => {
+                    a.vpblendvb(out, no.wide(), yes.wide(), mask.wide())?
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit(&self, a: &mut CodeAssembler, subtract: bool) -> Encoded<()> {
+        let mut pair = a.create_label();
+        let mut single = a.create_label();
+        let mut reduce = a.create_label();
+        let mut tail = a.create_label();
+        let mut done = a.create_label();
+        a.xor(r9d, r9d)?;
+        a.vpxor(ymm0, ymm0, ymm0)?;
+        a.vpxor(ymm1, ymm1, ymm1)?;
+        a.mov(r10, r8)?;
+        a.and(r10, -16)?;
+        a.je(single)?;
+        a.set_label(&mut pair)?;
+        self.evaluate(a, 0, false)?;
+        a.vpaddd(ymm0, ymm0, self.output.wide())?;
+        self.evaluate(a, 32, false)?;
+        a.vpaddd(ymm1, ymm1, self.output.wide())?;
+        a.add(r9, 16)?;
+        a.cmp(r9, r10)?;
+        a.jb(pair)?;
+        a.vpaddd(ymm0, ymm0, ymm1)?;
+        a.set_label(&mut single)?;
+        a.test(r8b, 8)?;
+        a.je(reduce)?;
+        self.evaluate(a, 0, false)?;
+        a.vpaddd(ymm0, ymm0, self.output.wide())?;
+        a.add(r9, 8)?;
+        a.set_label(&mut reduce)?;
+        a.vextracti128(xmm1, ymm0, 1)?;
+        a.vpaddd(xmm0, xmm0, xmm1)?;
+        for order in [0x4e, 0xb1] {
+            a.vpshufd(xmm1, xmm0, order)?;
+            a.vpaddd(xmm0, xmm0, xmm1)?;
+        }
+        a.cmp(r9, r8)?;
+        a.je(done)?;
+        a.set_label(&mut tail)?;
+        self.evaluate(a, 0, true)?;
+        // Only the low lane survives, including for broadcast constants.
+        a.vpaddd(xmm0, xmm0, self.output.low())?;
+        a.inc(r9)?;
+        a.cmp(r9, r8)?;
+        a.jb(tail)?;
+        a.set_label(&mut done)?;
+        a.vmovd(eax, xmm0)?;
+        a.vzeroupper()?;
+        if subtract {
+            a.neg(eax)?;
+        }
+        a.add(eax, r11d)?;
+        a.ret()
+    }
+}

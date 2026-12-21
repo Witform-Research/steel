@@ -1096,6 +1096,111 @@ fn native_leaf_functions_handle_long_unaligned_slices_and_wrapping_values() {
 }
 
 #[test]
+fn inlined_vector_expressions_match_checked_scalar_execution() {
+    if !msvc_installed()
+        && !["cc", "gcc", "clang"]
+            .iter()
+            .any(|tool| Command::new(tool).arg("--version").output().is_ok())
+    {
+        return;
+    }
+    let dir = TestDirectory::new();
+    let file = dir.join("kernels.stl");
+    let exe = dir.join(if cfg!(windows) {
+        "kernels.exe"
+    } else {
+        "kernels"
+    });
+    let mut src = include_str!("../../../examples/kernels.stl").to_owned();
+    // Equality at the threshold distinguishes strict from inclusive comparisons.
+    let mut checks = String::new();
+    let values: Vec<i32> = (0..72i32)
+        .map(|i| {
+            if i % 5 == 0 {
+                -3
+            } else {
+                i.wrapping_mul(123456789)
+            }
+        })
+        .collect();
+    for (index, op) in ["<", "<=", ">", ">=", "==", "!="].iter().enumerate() {
+        src.push_str(&format!(
+            "fn choose{index}(x:i32,y:i32)->i32{{if x{op}y{{x+1}}else{{x}}}}
+        fn select{index}(a:&[i32],y:i32)->i32{{let mut i:usize=0;let mut s=11;
+        while i<a.len(){{s=s+choose{index}(a[i],y);i=i+1;}}s}}"
+        ));
+        let result = values[..69].iter().copied().fold(11i32, |s, x| {
+            let yes = [x < -3, x <= -3, x > -3, x >= -3, x == -3, x != -3][index];
+            s.wrapping_add(x).wrapping_add(i32::from(yes))
+        });
+        checks.push_str(&format!(
+            "if select{index}(&a[..69],-3)!={result}{{return {};}}",
+            index + 10
+        ));
+    }
+    for n in (0..=17).chain([31, 32, 33, 63, 64, 65]) {
+        let mut distance = 0i32;
+        let mut deviations = 0i32;
+        let mut weighted = -3i32;
+        for i in 0..n {
+            let (x, y) = (values[i + 1], values[i + 2]);
+            distance = distance.wrapping_add(x.wrapping_sub(y).wrapping_pow(2));
+            deviations = deviations.wrapping_add(if x >= -3 {
+                x.wrapping_add(3)
+            } else {
+                (-3i32).wrapping_sub(x)
+            });
+            weighted = weighted.wrapping_sub(x.wrapping_mul(-3).wrapping_add(y));
+        }
+        checks.push_str(&format!(
+            "if distance(&a[1..{}],&a[2..])!={distance}{{return 1;}}
+            if deviations(&a[1..{}],-3)!={deviations}{{return 2;}}
+            if weighted(&a[1..{}],&a[2..],-3)!={weighted}{{return 3;}}",
+            n + 1,
+            n + 1,
+            n + 1
+        ));
+    }
+    fs::write(
+        &file,
+        format!("{src} fn main()->i32{{let a={values:?};{checks} 42}}"),
+    )
+    .unwrap();
+    for args in [
+        ["-O2", "--cpu=generic"],
+        ["-O3", "--cpu=generic"],
+        ["-O3", "--cpu=native"],
+    ] {
+        successful(cli().arg("build").args(args).arg(&file).arg("-o").arg(&exe));
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(42),
+            "{args:?}"
+        );
+    }
+    fs::write(
+        &file,
+        format!("{src} fn main()->i32{{let a={values:?};distance(&a[..65],&a[..64])}}"),
+    )
+    .unwrap();
+    successful(
+        cli()
+            .args(["build", "-O3", "--cpu=native"])
+            .arg(file)
+            .arg("-o")
+            .arg(&exe),
+    );
+    let status = Command::new(exe).status().unwrap();
+    #[cfg(windows)]
+    assert_eq!(status.code(), Some(0xc000001du32 as i32));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(matches!(status.signal(), Some(4 | 5)));
+    }
+}
+
+#[test]
 fn native_periodic_leafs_match_wrapping_reference_for_all_short_periods() {
     if !msvc_installed()
         && !["cc", "gcc", "clang"]
@@ -1145,6 +1250,17 @@ fn native_periodic_leafs_match_wrapping_reference_for_all_short_periods() {
                     "if {name}{period}({call})!={expected} {{return {period};}}\n"
                 ));
             }
+        }
+    }
+    for (id, k) in [37i32, 2000, 20000000].into_iter().enumerate() {
+        functions.push_str(&format!(
+            "fn prefixes{id}(s:i32,n:usize)->i32{{
+            let a=[s+{k},s-{k},s*2];let mut x=0;let mut i:usize=0;
+            while i<n {{x=x+a[i%3];i=i+1;}}x}}"
+        ));
+        for n in [1, 2, 3, 151, 152, 153] {
+            let expected = (0..n).fold(0i32, |x, i| x.wrapping_add([3 + k, 3 - k, 6][i % 3]));
+            checks.push_str(&format!("if prefixes{id}(3,{n})!={expected}{{return 24;}}"));
         }
     }
     fs::write(&file, format!("{functions} fn main()->i32{{{checks} 42}}")).unwrap();

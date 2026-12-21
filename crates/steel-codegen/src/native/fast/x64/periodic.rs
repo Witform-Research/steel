@@ -94,10 +94,22 @@ pub(super) fn emit(
         a.sub(r8d, eax)?;
     }
     let mut rows = a.create_label();
-    a.shl(r8, 4)?;
+    // Reserve four signed fields per row. Narrow rows fit more residues
+    // per cache line and use the scale field of an x86 addressing mode.
+    let width = if p.rows.iter().flatten().all(|&c| i8::try_from(c).is_ok()) {
+        1
+    } else if p.rows.iter().flatten().all(|&c| i16::try_from(c).is_ok()) {
+        2
+    } else {
+        4
+    };
+    if width == 4 {
+        a.shl(r8, 4)?;
+    }
     a.lea(r11, ptr(rows))?;
-    // Horner evaluation. Compute each coefficient using the low word of
-    // the quotient. The only live temporaries are eax and r10d.
+    // Horner evaluation using the low word of the quotient. The original
+    // length has been consumed and a spare volatile register is available.
+    let tmp = if input == r9d { ecx } else { r9d };
     let mut first = true;
     for k in (0..=2).rev() {
         if first && p.full[k] == 0 && p.rows.iter().all(|r| r[k] == 0) {
@@ -107,25 +119,30 @@ pub(super) fn emit(
         if !first {
             a.imul_2(eax, input)?;
         }
-        let cell = dword_ptr(r11 + r8 + 4 * k as i32);
+        let load = |a: &mut CodeAssembler, reg: AsmRegister32| match width {
+            1 => a.movsx(reg, byte_ptr(r11 + r8 * 4 + k as i32)),
+            2 => a.movsx(reg, word_ptr(r11 + r8 * 8 + 2 * k as i32)),
+            _ => a.mov(reg, dword_ptr(r11 + r8 + 4 * k as i32)),
+        };
         match p.full[k] {
-            0 => a.mov(out, cell)?,
+            0 => load(a, out)?,
             1 => {
-                a.mov(out, cell)?;
+                load(a, out)?;
                 a.add(out, edx)?;
             }
             -1 => {
-                a.mov(out, cell)?;
+                load(a, out)?;
                 a.sub(out, edx)?;
             }
-            -2 if first => {
-                a.lea(r10d, ptr(rdx + rdx))?;
-                a.mov(out, cell)?;
-                a.sub(out, r10d)?;
+            -2 => {
+                a.lea(tmp, ptr(rdx + rdx))?;
+                load(a, out)?;
+                a.sub(out, tmp)?;
             }
             coefficient => {
                 a.imul_3(out, edx, coefficient)?;
-                a.add(out, cell)?;
+                load(a, tmp)?;
+                a.add(out, tmp)?;
             }
         }
         if !first {
@@ -141,7 +158,13 @@ pub(super) fn emit(
     }
     a.ret()?;
     a.set_label(&mut rows)?;
-    a.db(&p.table(1))?;
+    let mut table = Vec::with_capacity(period * 4 * width);
+    for &[c, b, x] in &p.rows {
+        for field in [c, b, x, 0] {
+            table.extend_from_slice(&field.to_le_bytes()[..width]);
+        }
+    }
+    a.db(&table)?;
     Ok(true)
 }
 
@@ -163,6 +186,50 @@ fn linear(
         .all(|(i, v)| v[1] == coefficient.wrapping_mul(i as i32) && v[2] == 0)
     {
         return Ok(false);
+    }
+    // If the constant part follows floor(n / 2^shift), with an optional
+    // unit correction after a residue threshold, fold the quotient and
+    // prefix into a single shift. Prove it for every residue and one period.
+    let period = p.rows.len();
+    if let Ok(full) = usize::try_from(p.full[0])
+        && full.is_power_of_two()
+        && full <= period
+    {
+        let shift = (period / full).trailing_zeros();
+        let cut = p
+            .rows
+            .iter()
+            .enumerate()
+            .position(|(i, v)| v[0] != (i >> shift) as i32)
+            .unwrap_or(period);
+        if p.rows
+            .iter()
+            .enumerate()
+            .skip(cut)
+            .all(|(i, v)| v[0] == ((i >> shift) as i32) - 1)
+        {
+            let n = INT[index];
+            a.mov(rax, INPUT[index])?;
+            a.imul_2(x, n)?;
+            if coefficient != 1 {
+                a.imul_3(x, x, coefficient)?;
+            }
+            if shift != 0 {
+                a.shr(rax, shift)?;
+            }
+            if cut != period {
+                a.and(n, period as i32 - 1)?;
+                a.cmp(n, cut as i32)?;
+                // CF is one before the cut, zero at and beyond the cut.
+                a.adc(eax, -1)?;
+            }
+            a.add(eax, x)?;
+            if initial != 0 {
+                a.add(eax, initial)?;
+            }
+            a.ret()?;
+            return Ok(true);
+        }
     }
     let mut corrections = p.rows.iter().enumerate().filter(|(_, v)| v[0] != 0);
     let first = corrections.next();

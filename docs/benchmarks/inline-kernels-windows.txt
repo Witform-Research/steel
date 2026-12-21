@@ -1,0 +1,50 @@
+Windows x86-64, Intel Core i5-12450HX, logical CPU 2. Nine batch medians in ns/call.
+All three kernels run the same Steel source in both columns.
+
+node scripts/bench-kernels.mjs --avx2 --previous=target/before-inline.exe
+avx2 win32 x64 previous -O3 rustc 1.99.0 (b940084d7 2026-09-28)
+kernel         length       baseline       Steel-O3     ns/call
+distance           17         179.17           8.17
+distance         4096       47524.22        1182.79
+distance        65536      439981.25       40898.44
+distance      4194304    29620800.00     5534750.00
+deviations         17          85.39           9.17
+deviations       4096       10638.09         933.91
+deviations      65536      168378.12       14946.68
+deviations    4194304    10995100.00     1577975.00
+weighted           17          22.51          14.09
+weighted         4096        2077.69         669.87
+weighted        65536       35553.12       17291.80
+weighted      4194304     2873950.00     2450850.00
+
+node scripts/bench-kernels.mjs --avx2
+avx2 win32 x64 current -O2 rustc 1.99.0 (b940084d7 2026-09-28)
+kernel         length       baseline       Steel-O3     ns/call
+distance           17         111.76           8.00
+distance         4096       17642.19         681.36
+distance        65536      283875.00       16545.51
+distance      4194304    18558500.00     2535150.00
+deviations         17          85.44           9.70
+deviations       4096       22973.44         888.48
+deviations      65536      373125.00       15075.39
+deviations    4194304    26389700.00     1700550.00
+weighted           17          63.43           9.28
+weighted         4096       10949.32         713.67
+weighted        65536      111509.38       37284.57
+weighted      4194304     7259800.00     2438625.00
+
+node scripts/bench-kernels.mjs
+generic win32 x64 current -O2 rustc 1.99.0 (b940084d7 2026-09-28)
+kernel         length       baseline       Steel-O3     ns/call
+distance           17         102.16          14.11
+distance         4096       17710.55        2216.63
+distance        65536      283303.12       35507.81
+distance      4194304    18121700.00     2952550.00
+deviations         17          89.05          16.34
+deviations       4096       22862.11        2236.60
+deviations      65536      364034.38       35823.05
+deviations    4194304    24967900.00     2616400.00
+weighted           17          58.73          16.53
+weighted         4096        6916.99        2254.30
+weighted        65536      112523.44       35516.41
+weighted      4194304     7266700.00     2995450.00
