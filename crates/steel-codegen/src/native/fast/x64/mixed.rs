@@ -183,7 +183,12 @@ impl Kernel {
         Ok(())
     }
 
-    pub(super) fn emit(&self, a: &mut CodeAssembler, subtract: bool) -> Encoded<()> {
+    pub(super) fn emit(
+        &self,
+        a: &mut CodeAssembler,
+        subtract: bool,
+        hot: Option<i32>,
+    ) -> Encoded<()> {
         let mut pair = a.create_label();
         let mut single = a.create_label();
         let mut reduce = a.create_label();
@@ -192,6 +197,18 @@ impl Kernel {
         a.xor(r9d, r9d)?;
         a.vpxor(ymm0, ymm0, ymm0)?;
         a.vpxor(ymm1, ymm1, ymm1)?;
+        if let Some(n) = hot.filter(|&n| (8..=32).contains(&n) && n % 8 == 0) {
+            let mut general = a.create_label();
+            a.cmp(r8, n)?;
+            a.jne(general)?;
+            for i in 0..n / 8 {
+                self.evaluate(a, 32 * i, false)?;
+                a.vpaddd(ymm0, ymm0, self.output.wide())?;
+            }
+            a.mov(r9d, n)?;
+            a.jmp(reduce)?;
+            a.set_label(&mut general)?;
+        }
         a.mov(r10, r8)?;
         a.and(r10, -16)?;
         a.je(single)?;

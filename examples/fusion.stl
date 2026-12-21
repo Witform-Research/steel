@@ -1,0 +1,70 @@
+fn combined(a: &[i32]) -> i32 {
+    total(a) + squared(a)
+}
+
+fn nested(a: &[i32]) -> i32 {
+    combined(a) - total(a)
+}
+
+fn total(a: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut x = 3;
+    while i < a.len() {
+        x = x + a[i];
+        i = i + 1;
+    }
+    x
+}
+
+fn squared(a: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut x = 7;
+    while i < a.len() {
+        let v = a[i];
+        x = x + v * v;
+        i = i + 1;
+    }
+    x
+}
+
+fn adjacent(a: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut x = 3;
+    while i < a.len() {
+        x = x + a[i];
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    let mut y = 7;
+    while j < a.len() {
+        let v = a[j];
+        y = y + v * v;
+        j = j + 1;
+    }
+    x + y
+}
+
+fn paired(a: &[i32], b: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut value = 11;
+    while i < a.len() {
+        value = value - a[i] * b[i];
+        i = i + 1;
+    }
+    value
+}
+
+fn recurrence(seed: i32, n: usize) -> i32 {
+    let cycle = [seed, seed + 1, seed - 1, seed + 2];
+    let mut i: usize = 0;
+    let mut x = 13;
+    while i < n {
+        x = x * 3 + cycle[i % 4];
+        i = i + 1;
+    }
+    x
+}
+
+fn scaled(a: &[i32]) -> i32 {
+    17 + total(a) * 3 - squared(a)
+}

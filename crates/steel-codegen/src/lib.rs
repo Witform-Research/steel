@@ -2,6 +2,8 @@
 
 mod float_remainder;
 mod native;
+mod profile;
+pub use profile::{PROFILE_LIMIT, Pgo};
 mod wasm;
 
 use std::collections::HashSet;
@@ -90,6 +92,33 @@ pub fn compile_for_cpu(
     options: &CodegenOptions,
     cpu: NativeCpu,
 ) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    compile_profiled(program, interner, options, cpu, Pgo::Off)
+}
+
+/// Compile with optional native trip-count instrumentation or feedback.
+/// Feedback only selects guarded paths. It never proves a MIR precondition.
+pub fn compile_profiled(
+    program: &MirProgram,
+    interner: &Interner,
+    options: &CodegenOptions,
+    cpu: NativeCpu,
+    profile: Pgo<'_>,
+) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    if !matches!(profile, Pgo::Off)
+        && (options.target != Target::Native
+            || options.opt_level != OptimizationLevel::O3
+            || !cfg!(all(
+                target_arch = "x86_64",
+                target_pointer_width = "64",
+                any(windows, target_os = "linux")
+            )))
+    {
+        return Err(vec![backend_error(
+            "E4018",
+            "profiling requires native x86-64 -O3 on Windows or Linux",
+            Span::default(),
+        )]);
+    }
     if options.target != Target::Native && cpu != NativeCpu::Generic {
         return Err(vec![backend_error(
             "E4016",
@@ -105,7 +134,7 @@ pub fn compile_for_cpu(
             Span::default(),
         )]);
     }
-    compile_with_profile(program, interner, options, false, avx2)
+    compile_with_profile(program, interner, options, false, avx2, profile)
 }
 
 /// Compile a closed Wasm computation. Only the host chooses this policy.
@@ -121,7 +150,7 @@ pub fn compile_agent(
             Span::default(),
         )]);
     }
-    compile_with_profile(program, interner, options, true, false)
+    compile_with_profile(program, interner, options, true, false, Pgo::Off)
 }
 
 fn compile_with_profile(
@@ -130,6 +159,7 @@ fn compile_with_profile(
     options: &CodegenOptions,
     agent: bool,
     avx2: bool,
+    profile: Pgo<'_>,
 ) -> Result<Vec<u8>, Vec<Diagnostic>> {
     verify(program)?;
     let target_width = match options.target {
@@ -250,6 +280,25 @@ fn compile_with_profile(
             // pass adds its own loop counters and control flow.
             steel_mir::inline_small_calls(&mut optimized)?;
             plans = native::plans(&optimized);
+            if let Pgo::Use(data) = profile {
+                let mut counts = profile::parse(data)
+                    .map_err(|e| vec![backend_error("E4018", e, Span::default())])?;
+                for f in &optimized.functions {
+                    if let Some(name) = interner.resolve(f.name)
+                        && let Some(count) = counts.remove(name)
+                        && let Some(plan) = plans.get_mut(&f.def_id)
+                    {
+                        plan.specialize(count);
+                    }
+                }
+                if let Some(name) = counts.keys().min() {
+                    return Err(vec![backend_error(
+                        "E4018",
+                        format!("unknown function in profile: {name}"),
+                        Span::default(),
+                    )]);
+                }
+            }
         }
         steel_mir::summarize_reductions(&mut optimized);
         verify(&optimized)?;
@@ -264,7 +313,15 @@ fn compile_with_profile(
         None => (program, interner, None),
     };
     match options.target {
-        Target::Native => native::emit_object(program, interner, options, helper, &plans, avx2),
+        Target::Native => native::emit_object(
+            program,
+            interner,
+            options,
+            helper,
+            &plans,
+            avx2,
+            matches!(profile, Pgo::Generate),
+        ),
         Target::Wasm32WasiP1 => wasm::emit_module(program, interner, agent, helper),
     }
 }

@@ -96,6 +96,18 @@ fn expression(
             if !expression(a, p, l, scratch, budget)? {
                 return Ok(false);
             }
+            // x - 2*y needs no additional live scratch register when y
+            // is already available. Both subtractions wrap in i32.
+            if op == Op::Subtract
+                && let Node::Binary(Op::Multiply, y, scale) = p.nodes[r]
+                && let Node::Const(2) = p.nodes[scale]
+                && let Node::Arg(i) = p.nodes[y]
+                && let Some(&arg) = INT.get(i)
+            {
+                a.sub(out, arg)?;
+                a.sub(out, arg)?;
+                return Ok(true);
+            }
             if let Node::Const(n) = p.nodes[r] {
                 match op {
                     Op::Add => a.add(out, n)?,

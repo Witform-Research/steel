@@ -17,6 +17,61 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
+## Global summaries and loop fusion on Windows x86-64
+
+The [40-case comparison](../scripts/bench-report.mjs) covers the same ten exported functions as before. It provides a regression check. None of these functions contains adjacent reductions or calls to another Steel function. Each run used logical CPU 2 on an Intel Core i5-12450HX with Steel `-O3 --cpu=avx2` and rustc 1.99.0 with `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`. Periodic cases use the Rust column with matching mathematics. A win means a lower median of the three paired round percentages. No threshold for statistical significance is applied.
+
+| Run | Steel lower | Rust lower | Tied | Steel lower every round |
+| --- | ---: | ---: | ---: | ---: |
+| [Before module analysis](benchmarks/before-ipo-windows.txt) | 32 | 8 | 0 | 21 |
+| [First build, run 1](benchmarks/ipo1-windows.txt) | 28 | 11 | 1 | 23 |
+| [First build, run 2](benchmarks/ipo2-windows.txt) | 32 | 8 | 0 | 24 |
+| [Final build, run 1](benchmarks/ipo3-windows.txt) | 32 | 8 | 0 | 22 |
+| [Final build, run 2](benchmarks/ipo4-windows.txt) | 37 | 3 | 0 | 27 |
+
+The final build uses one addition and one mask to recover the remainder from the quotient for periods of the form 2^k − 1. This affects `mixed` in this matrix. All four `mixed` lengths had lower Steel medians in both final runs. Rust was faster in both runs on aligned `sum` at 65,536 elements, `cycle4` at 4 and `score`. The other timings illustrate run-to-run variation. The two compilers emitted identical instructions for `add` and `smaller` in the Windows objects inspected. Small changes in their relative times do not establish a code generation advantage. The results do not establish a win in all 40 cases.
+
+### Separate Steel experiment
+
+The [training and fusion log](benchmarks/fusion-windows.txt) compares the compiler immediately before module analysis with normal and feedback builds. This example has no period of the form 2^k − 1. Numbers are nanoseconds per call in the two passes. This experiment measures changes within Steel. The Rust host checks expected values outside the timed region.
+
+| Function and length | Earlier Steel | Module analysis | With feedback |
+| --- | ---: | ---: | ---: |
+| adjacent 4096 | 3354.10 / 3173.07 | 196.53 / 187.13 | 187.84 / 193.87 |
+| combined 32 | 5.29 / 5.17 | 2.48 / 2.44 | 2.72 / 2.27 |
+| nested 4096 | 270.61 / 262.13 | 151.95 / 132.50 | 133.50 / 133.50 |
+| recurrence 32 | 1.69 / 1.45 | 1.61 / 1.45 | 0.82 / 0.73 |
+| recurrence 4096 | 2.47 / 2.53 | 2.59 / 2.46 | 3.66 / 2.59 |
+
+The largest change comes from replacing the two scalar loops in `adjacent` with one vector traversal, roughly 17× at length 4096. The earlier compiler already vectorized the two individual callees of `combined`. At length 32, fusion roughly halved call time for `combined` and the trained recurrence took about half the normal time. The extra guard can cost time on other lengths. Even at the trained length the vector results vary between passes. Recheck a representative workload before deploying feedback.
+
+## Training a native object
+
+Run `node scripts/bench-fusion.mjs --avx2` after building the release CLI. It compiles and trains [the example](../examples/fusion.stl), prints the histogram, recompiles with feedback and checks both paths against [a Rust reference](../examples/profile.rs). Omit `--avx2` to use baseline SIMD. Add `--previous=path/to/stl` for a third comparison. The example records 36 calls of length 32 and four of length 17 per top-level operation. Nested calls contribute their own samples. Timing uses separate executables and two passes in opposite order, each reporting the median of 11 batches in nanoseconds per call.
+
+For manual use on Linux x86-64, after `cargo build --release -p steel-cli` run
+
+```sh
+target/release/stl build examples/fusion.stl -O3 --cpu=native --emit=obj --profile-generate -o train.o
+rustc --edition=2024 -O --cfg training examples/profile.rs -C link-arg=train.o -o train
+./train > training.pgo
+target/release/stl build examples/fusion.stl -O3 --cpu=native --emit=obj --profile-use training.pgo -o guided.o
+rustc --edition=2024 -O examples/profile.rs -C link-arg=guided.o -o guided
+./guided --time
+```
+
+The instrumented object imports the C ABI function `void __steel_profile_v1(const uint8_t *name, size_t name_len, size_t trip_count)`. The first two arguments describe a static UTF-8 function name without a terminator. The third is a count in elements. Link only with a trusted recorder and run only trusted native code. Keep histograms private if lengths or names are sensitive. Use the Node script on Windows to avoid shell-dependent text encodings.
+
+The file is UTF-8 with the header `steel-pgo-v1` and one whitespace-separated row per distinct function and length. Columns are name, unsigned 64-bit length and positive unsigned 64-bit frequency. For example
+
+```text
+steel-pgo-v1
+combined 17 8
+combined 32 72
+```
+
+A function needs at least 16 observations and a single count representing at least 80% of them. Files larger than 1 MiB, duplicate rows, overflow, unknown names and malformed data produce `E4018`. Incompatible CLI options return exit code 2. Profiles are keyed by name, so retrain after changes. A stale histogram can waste time or increase code size. Runtime guards remain mandatory. The [IR rules](ir-spec.md#guarded-length-specialization) list eligible loop shapes and length limits. The 40-case benchmark never passes a profile to either compiler.
+
 ## Inlining, cache use and vector expressions on Windows x86-64
 
 The [original matrix](../scripts/bench-report.mjs) still compares 40 cases from ten functions. The compiler was built in release mode. Each run used the same Intel Core i5-12450HX logical CPU 2, Steel `-O3 --cpu=avx2`, rustc 1.99.0 with `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`, and the same input sizes, reference functions and timings. For periodic loops the comparator is Rust with the matched mathematical formulas. Each comparison is the median of three percentages, one per round, computed from the reported medians of nine batches. A tie indicates equal medians at the precision recorded in the log.

@@ -1,10 +1,11 @@
 //! Native selection on verified, promoted SSA. The recognized sublanguage is
-//! deliberately total: no calls, observable writes, arbitrary pointers, division
+//! deliberately total: no opaque calls, observable writes, arbitrary pointers, division
 //! or speculative loads through a conditional. Anything else uses ordinary MIR.
 use super::*;
 use BinaryOperator as Op;
 use steel_types::{ElementId, TypeId};
 mod emit;
+mod fusion;
 mod prefix;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ enum Limit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sym {
     Expr(Id),
+    Sum { initial: i32, term: Id },
     Index,
     Next,
     Mod(usize),
@@ -67,6 +69,7 @@ enum Action {
 pub(crate) struct Plan {
     nodes: Vec<Node>,
     action: Action,
+    hot_len: Option<i32>,
     initial: Option<Id>,
     limit: Option<Limit>,
     checked: Vec<usize>,
@@ -74,6 +77,17 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn specialize(&mut self, count: Option<i32>) {
+        self.hot_len = count;
+    }
+
+    pub(super) fn probe(&self) -> Option<(usize, bool)> {
+        match (self.action, self.limit?) {
+            (Action::Vector { .. }, Limit::Len(i)) => Some((i, true)),
+            (Action::Vector { .. } | Action::Periodic { .. }, Limit::Arg(i)) => Some((i, false)),
+            _ => None,
+        }
+    }
     pub(super) fn leaf(&self, avx2: bool, span: Span) -> Result<Option<Vec<u8>>, Vec<Diagnostic>> {
         #[cfg(all(
             target_arch = "x86_64",
@@ -105,10 +119,7 @@ pub(crate) fn plans(p: &MirProgram) -> HashMap<steel_hir::DefId, Plan> {
     if !cfg!(target_arch = "x86_64") {
         return HashMap::new();
     }
-    p.functions
-        .iter()
-        .filter_map(|f| Some((f.def_id, analyze(f)?)))
-        .collect()
+    fusion::module_plans(p)
 }
 
 #[derive(Clone)]
@@ -124,6 +135,8 @@ struct Analysis<'a> {
     nodes: Vec<Node>,
     header: Option<BlockId>,
     index_pos: usize,
+    acc_pos: usize,
+    carried: Option<(usize, Sym)>,
     checked: Vec<usize>,
     period: usize,
     steps: usize,
@@ -202,35 +215,40 @@ impl Analysis<'_> {
     }
     fn instructions(&mut self, block: BlockId, entry: bool) -> Option<()> {
         for inst in &self.f.blocks.get(block.0 as usize)?.instructions {
-            self.steps = self.steps.checked_sub(1)?;
-            if let Instruction::Store { ptr, value, .. } = *inst {
-                if !entry {
-                    return None;
-                }
-                match (self.get(ptr)?, self.get(value)?) {
-                    (Sym::Field(s, i), Sym::Expr(v)) => {
-                        let Slot::Array(items) = self.slots.get_mut(s)? else {
-                            return None;
-                        };
-                        *items.get_mut(i)? = Some(v);
-                    }
-                    (Sym::Slot(s), Sym::Slice(v)) => {
-                        let Slot::Slice(slot) = self.slots.get_mut(s)? else {
-                            return None;
-                        };
-                        *slot = Some(v);
-                    }
-                    (Sym::Slot(s), Sym::Array(src)) => {
-                        let copy = self.slots.get(src)?.clone();
-                        *self.slots.get_mut(s)? = copy;
-                    }
-                    _ => return None,
-                }
-            } else {
-                let dst = inst.result()?;
-                let v = self.eval(inst, entry)?;
-                self.bind(dst, v)?;
+            self.instruction(inst, entry)?;
+        }
+        Some(())
+    }
+
+    fn instruction(&mut self, inst: &Instruction, entry: bool) -> Option<()> {
+        self.steps = self.steps.checked_sub(1)?;
+        if let Instruction::Store { ptr, value, .. } = *inst {
+            if !entry {
+                return None;
             }
+            match (self.get(ptr)?, self.get(value)?) {
+                (Sym::Field(s, i), Sym::Expr(v)) => {
+                    let Slot::Array(items) = self.slots.get_mut(s)? else {
+                        return None;
+                    };
+                    *items.get_mut(i)? = Some(v);
+                }
+                (Sym::Slot(s), Sym::Slice(v)) => {
+                    let Slot::Slice(slot) = self.slots.get_mut(s)? else {
+                        return None;
+                    };
+                    *slot = Some(v);
+                }
+                (Sym::Slot(s), Sym::Array(src)) => {
+                    let copy = self.slots.get(src)?.clone();
+                    *self.slots.get_mut(s)? = copy;
+                }
+                _ => return None,
+            }
+        } else {
+            let dst = inst.result()?;
+            let v = self.eval(inst, entry)?;
+            self.bind(dst, v)?;
         }
         Some(())
     }
@@ -377,7 +395,12 @@ impl Analysis<'_> {
                         if self.get(*arguments.get(self.index_pos)?)? != Next {
                             return None;
                         }
-                        let Expr(x) = self.get(*arguments.get(1 - self.index_pos)?)? else {
+                        if let Some((i, expected)) = self.carried
+                            && self.get(*arguments.get(i)?)? != expected
+                        {
+                            return None;
+                        }
+                        let Expr(x) = self.get(*arguments.get(self.acc_pos)?)? else {
                             return None;
                         };
                         return Some(x);
@@ -435,7 +458,7 @@ impl Analysis<'_> {
     }
 }
 
-fn analyze(f: &MirFunction) -> Option<Plan> {
+fn setup(f: &MirFunction) -> Option<Analysis<'_>> {
     use Sym::*;
     if f.return_type != Type::I32
         || f.intrinsic.is_some()
@@ -451,6 +474,8 @@ fn analyze(f: &MirFunction) -> Option<Plan> {
         nodes: vec![],
         header: None,
         index_pos: 0,
+        acc_pos: 1,
+        carried: None,
         checked: vec![],
         period: 1,
         steps: 384,
@@ -467,6 +492,12 @@ fn analyze(f: &MirFunction) -> Option<Plan> {
         };
         a.bind(p, v)?;
     }
+    Some(a)
+}
+
+fn analyze(f: &MirFunction) -> Option<Plan> {
+    use Sym::*;
+    let mut a = setup(f)?;
     let entry = f.blocks.get(f.entry.0 as usize)?;
     a.instructions(f.entry, true)?;
     if matches!(
@@ -480,6 +511,7 @@ fn analyze(f: &MirFunction) -> Option<Plan> {
         return Some(Plan {
             nodes: a.nodes,
             action: Action::Scalar(value),
+            hot_len: None,
             initial: None,
             limit: None,
             checked: vec![],
@@ -509,6 +541,7 @@ fn analyze(f: &MirFunction) -> Option<Plan> {
         return None;
     };
     a.index_pos = pos;
+    a.acc_pos = 1 - pos;
     a.header = Some(*target);
     a.bind(h.parameters[pos], Index)?;
     a.bind(h.parameters[1 - pos], Expr(acc))?;
@@ -528,6 +561,9 @@ fn analyze(f: &MirFunction) -> Option<Plan> {
     };
     a.edge(*else_block, else_arguments)?;
     let exit = f.blocks.get(else_block.0 as usize)?;
+    if matches!(exit.terminator, Terminator::Goto { .. }) {
+        return fusion::adjacent(f);
+    }
     if !exit
         .instructions
         .iter()
@@ -598,6 +634,7 @@ fn analyze(f: &MirFunction) -> Option<Plan> {
     Some(Plan {
         nodes: a.nodes,
         action: action?,
+        hot_len: None,
         initial: Some(initial),
         limit: Some(limit),
         checked: a.checked,

@@ -306,3 +306,92 @@ fn preserves_conditional_traps_and_observable_effects() {
         assert!(analyze(&program(src).functions[0]).is_none(), "{src}");
     }
 }
+
+#[test]
+fn module_summaries_fuse_adjacent_and_nested_reductions() {
+    let p = program(include_str!("../../../../../examples/fusion.stl"));
+    let plans = fusion::module_plans(&p);
+    assert_eq!(plans.len(), 8);
+    let nested = &plans[&p.functions[1].def_id];
+    assert!(matches!(nested.action, Action::Vector {term,..}
+        if matches!(nested.nodes[term],Node::Binary(Op::Multiply,x,y) if x==y)));
+    for (function, init) in p.functions.iter().zip([10, 7, 3, 7, 10]) {
+        let plan = &plans[&function.def_id];
+        assert_eq!(plan.checked, [0]);
+        assert_eq!(plan.limit, Some(Limit::Len(0)));
+        assert_eq!(plan.nodes[plan.initial.unwrap()], Node::Const(init));
+        assert!(matches!(plan.action, Action::Vector { .. }));
+        assert_eq!(
+            plan.nodes.iter().filter(|n| **n == Node::Read(0)).count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn fusion_rejects_cross_iteration_state_traps_recursion_and_distinct_domains() {
+    let src = include_str!("../../../../../examples/fusion.stl");
+    for changed in [
+        src.replace("y + v * v", "y + v * x"),
+        src.replace("y + v * v", "y * 2 + v"),
+        src.replace("y + v * v", "y + 9 / v"),
+        src.replace("j = j + 1", "j = j + 2"),
+        src.replace("j < a.len()", "j < 32"),
+        src.replace("let mut j: usize = 0", "let mut j: usize = 1"),
+    ] {
+        let p = program(&changed);
+        assert!(!fusion::module_plans(&p).contains_key(&p.functions[4].def_id));
+    }
+    let p = program(&format!(
+        "{src}
+        fn different(a:&[i32], b:&[i32])->i32{{total(a)+squared(b)}}
+        fn recurse(a:&[i32])->i32{{total(a)+recurse(a)}}
+        fn trap(a:&[i32])->i32{{let d=2/total(a); squared(a)}}
+        fn nonlinear(a:&[i32])->i32{{total(a)*squared(a)}}
+        fn second(a:&[i32], b:&[i32])->i32{{total(b)+squared(b)}}"
+    ));
+    let plans = fusion::module_plans(&p);
+    assert_eq!(plans.len(), 9);
+    assert_eq!(plans[&p.functions.last().unwrap().def_id].checked, [1]);
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn profile_guard_checks_the_full_length_after_all_slice_guards() {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
+    let p = program(include_str!("../../../../../examples/simd.stl"));
+    let dot = &p.functions[1];
+    let mut plan = analyze(dot).unwrap();
+    let ordinary = plan.leaf(true, dot.span).unwrap().unwrap();
+    plan.specialize(Some(31));
+    assert_eq!(ordinary, plan.leaf(true, dot.span).unwrap().unwrap());
+    plan.specialize(Some(32));
+    let guided = plan.leaf(true, dot.span).unwrap().unwrap();
+    assert_ne!(ordinary, guided);
+    let code: Vec<_> = Decoder::new(64, &guided, DecoderOptions::NONE)
+        .into_iter()
+        .take_while(|i| i.mnemonic() != Mnemonic::Ret)
+        .collect();
+    let bounds = code
+        .iter()
+        .position(|i| i.mnemonic() == Mnemonic::Ja)
+        .unwrap();
+    let guard = code
+        .iter()
+        .position(|i| {
+            i.mnemonic() == Mnemonic::Cmp
+                && i.op0_register() == Register::R8
+                && i.immediate32() == 32
+        })
+        .unwrap();
+    let first = code
+        .iter()
+        .position(|i| i.mnemonic() == Mnemonic::Vmovdqu)
+        .unwrap();
+    assert!(bounds < guard && guard < first);
+    assert_eq!(code[guard + 1].mnemonic(), Mnemonic::Jne);
+}

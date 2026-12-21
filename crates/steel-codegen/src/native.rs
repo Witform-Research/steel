@@ -28,6 +28,7 @@ pub(super) fn emit_object(
     helper: Option<steel_hir::DefId>,
     plans: &HashMap<steel_hir::DefId, fast::Plan>,
     avx2: bool,
+    instrument: bool,
 ) -> Result<Vec<u8>, Vec<Diagnostic>> {
     let span = program
         .functions
@@ -115,6 +116,36 @@ pub(super) fn emit_object(
         &main_body_name,
     )?;
 
+    let recorder = if instrument {
+        let name = "__steel_profile_v1";
+        if program
+            .functions
+            .iter()
+            .any(|f| interner.resolve(f.name) == Some(name))
+        {
+            return Err(vec![backend_error(
+                "E4018",
+                "profile recorder symbol is reserved during instrumentation",
+                span,
+            )]);
+        }
+        if !plans.values().any(|p| p.probe().is_some()) {
+            return Err(vec![backend_error(
+                "E4018",
+                "no dynamic reductions to instrument",
+                span,
+            )]);
+        }
+        let mut sig = module.make_signature();
+        sig.params.extend([AbiParam::new(types::I64); 3]);
+        Some(
+            module
+                .declare_function(name, Linkage::Import, &sig)
+                .map_err(|e| vec![backend_error("E4018", e.to_string(), span)])?,
+        )
+    } else {
+        None
+    };
     for function in &program.functions {
         let Some(func_id) = signatures.get(&function.def_id).copied() else {
             return Err(vec![backend_error(
@@ -123,7 +154,19 @@ pub(super) fn emit_object(
                 function.span,
             )]);
         };
-        if let Some(plan) = plans.get(&function.def_id)
+        let plan = plans.get(&function.def_id);
+        let probe = recorder.and_then(|recorder| {
+            let (index, descriptor) = plan?.probe()?;
+            Some(Probe {
+                recorder,
+                index,
+                descriptor,
+                name: interner.resolve(function.name)?,
+            })
+        });
+        // Training executes the original calls, including nested reductions.
+        let plan = plan.filter(|_| probe.is_none());
+        if let Some(plan) = plan
             && let Some(code) = plan.leaf(avx2, function.span)?
         {
             // Avoid padding a one-instruction body to a full vector boundary.
@@ -151,7 +194,7 @@ pub(super) fn emit_object(
             .clone();
         context.func.name = ir::UserFuncName::user(0, func_id.as_u32());
         let mut builder_context = FunctionBuilderContext::new();
-        if let Some(plan) = plans.get(&function.def_id) {
+        if let Some(plan) = plan {
             plan.emit(
                 &mut context,
                 &mut builder_context,
@@ -166,7 +209,10 @@ pub(super) fn emit_object(
             &mut module,
             &mut context,
             &mut builder_context,
-            pointer_width,
+            FunctionOptions {
+                pointer_width,
+                probe,
+            },
         ) {
             return Err(vec![diagnostic]);
         }
@@ -343,6 +389,50 @@ fn declare_functions(
     Ok(declarations)
 }
 
+struct FunctionOptions<'a> {
+    pointer_width: PointerWidth,
+    probe: Option<Probe<'a>>,
+}
+
+struct Probe<'a> {
+    recorder: FuncId,
+    index: usize,
+    descriptor: bool,
+    name: &'a str,
+}
+
+fn record_length(
+    module: &mut ObjectModule,
+    builder: &mut FunctionBuilder<'_>,
+    incoming: &[Value],
+    Probe {
+        recorder,
+        index,
+        descriptor,
+        name,
+    }: Probe<'_>,
+) -> Result<(), String> {
+    let arg = *incoming.get(index).ok_or("invalid profile argument")?;
+    let count = if descriptor {
+        builder.ins().load(types::I64, MemFlagsData::new(), arg, 8)
+    } else {
+        arg
+    };
+    // The callback sees only a read-only function name and the trip count.
+    let data = module
+        .declare_anonymous_data(false, false)
+        .map_err(|e| e.to_string())?;
+    let mut desc = cranelift_module::DataDescription::new();
+    desc.define(name.as_bytes().into());
+    module.define_data(data, &desc).map_err(|e| e.to_string())?;
+    let global = module.declare_data_in_func(data, builder.func);
+    let addr = builder.ins().symbol_value(types::I64, global);
+    let size = builder.ins().iconst(types::I64, name.len() as i64);
+    let callback = module.declare_func_in_func(recorder, builder.func);
+    builder.ins().call(callback, &[addr, size, count]);
+    Ok(())
+}
+
 fn define_function(
     function: &MirFunction,
     program: &MirProgram,
@@ -350,7 +440,10 @@ fn define_function(
     module: &mut ObjectModule,
     context: &mut cranelift_codegen::Context,
     builder_context: &mut FunctionBuilderContext,
-    pointer_width: PointerWidth,
+    FunctionOptions {
+        pointer_width,
+        probe,
+    }: FunctionOptions<'_>,
 ) -> Result<(), Diagnostic> {
     let mut builder = FunctionBuilder::new(&mut context.func, builder_context);
     let prologue = builder.create_block();
@@ -408,6 +501,10 @@ fn define_function(
         .map(BlockArg::Value)
         .collect();
     builder.switch_to_block(prologue);
+    if let Some(probe) = probe {
+        record_length(module, &mut builder, &incoming, probe)
+            .map_err(|e| backend_error("E4018", e, function.span))?;
+    }
     builder.ins().jump(entry, &arguments);
 
     let order = reverse_postorder(function);

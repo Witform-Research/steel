@@ -80,6 +80,14 @@ Wasm, including `--agent`, continues to use the portable graph. The native optim
 
 The agent runner checks the final bytes with a separate `steel-verify` process. Its library has no dependencies on the compiler crates or a Wasm execution engine. It checks each function's dispatch loop, allowed instructions, frame reservation and direct call graph, then compares its results with the manifest. The runner passes the checked buffer to Node without reopening the file.
 
+## Module analysis and profile feedback
+
+At native x86-64 `-O3`, the selector builds a reverse call graph over the verified module. [Bottom-up analysis](../crates/steel-codegen/src/native/fast/fusion.rs) propagates summaries of pure scalar functions and compatible slice reductions into callers. It can replace two source loops or calls through several wrappers with one vector loop. All exported function definitions remain available. [Fusion rules](ir-spec.md#reduction-fusion) describe the dependence and bounds checks.
+
+The library entry point `compile_profiled` accepts `Pgo::Off`, `Pgo::Generate` or `Pgo::Use(text)`. With generation enabled, Cranelift emits a call to a trusted host recorder at the entry of each eligible reduction. The recorder receives the function name and actual trip count. To measure nested invocations the instrumented functions keep their calls. Normal and feedback builds have no recorder dependency. The host controls collection, storage and reuse of the [histogram](performance.md#training-a-native-object). Names and lengths may reveal workload information.
+
+Feedback can select a guarded fast path for a frequent length. It cannot add a capability, grant memory access, enable CPU features, change the ABI or disable MIR verification. The compiler never executes the training object. Both profile flags are restricted to native x86-64 `-O3` on Windows and Linux. Wasm and agent compilation exclude instrumentation and feedback.
+
 ## Commands and verification
 
 ```text

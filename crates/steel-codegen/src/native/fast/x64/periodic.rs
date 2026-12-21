@@ -44,6 +44,28 @@ pub(super) fn emit(
         return Ok(false);
     }
     let period = p.rows.len();
+    if let Some(hot) = plan.hot_len {
+        let mut general = a.create_label();
+        a.cmp(n, hot)?;
+        a.jne(general)?;
+        let [c, b, d] = specialize(&p, *initial, multiplier, hot as usize);
+        if d != 0 {
+            a.imul_3(eax, x, d)?;
+            if b != 0 {
+                a.add(eax, b)?;
+            }
+            a.imul_2(eax, x)?;
+        } else if b != 0 {
+            a.imul_3(eax, x, b)?;
+        } else {
+            a.xor(eax, eax)?;
+        }
+        if c != 0 {
+            a.add(eax, c)?;
+        }
+        a.ret()?;
+        a.set_label(&mut general)?;
+    }
     if multiplier != 1 {
         if !period.is_power_of_two() || p.rows.iter().chain([&p.full]).any(|v| v[2] != 0) {
             return Ok(false);
@@ -71,27 +93,41 @@ pub(super) fn emit(
         let Some((magic, shift)) = reciprocal(period) else {
             return Ok(false);
         };
+        // A partial first period uses row n with quotient zero. Compare
+        // the entire usize before using n directly as a table index.
+        let mut partial = a.create_label();
+        a.xor(edx, edx)?;
+        a.cmp(r8, period as i32)?;
+        a.jb(partial)?;
         a.mov(rax, magic)?;
         a.mul(r8)?;
         a.shr(rdx, shift)?;
-        // The exact remainder is smaller than 16 and fits in the low word.
-        // Keep the integer multiplier available for Horner evaluation.
-        // A product of two LEA scales also shortens the path to the load.
-        let scales = [2, 3, 5, 9];
-        if let Some((left, right)) = scales.into_iter().find_map(|l| {
-            scales
-                .into_iter()
-                .find(|&r| l * r == period)
-                .map(|r| (l, r))
-        }) {
-            a.lea(eax, ptr(rdx + rdx * (left as i32 - 1)))?;
-            a.lea(eax, ptr(rax + rax * (right as i32 - 1)))?;
-        } else if scales.contains(&period) {
-            a.lea(eax, ptr(rdx + rdx * (period as i32 - 1)))?;
+        if (period + 1).is_power_of_two() {
+            // n = q*(2^k-1)+r implies n+q = q*2^k+r. The low k bits
+            // hold the exact remainder even when the addition wraps.
+            a.add(r8d, edx)?;
+            a.and(r8d, period as i32)?;
         } else {
-            a.imul_3(eax, edx, period as i32)?;
+            // The exact remainder is smaller than 16 and fits in the low word.
+            // Keep the integer multiplier available for Horner evaluation.
+            // A product of two LEA scales also shortens the path to the load.
+            let scales = [2, 3, 5, 9];
+            if let Some((left, right)) = scales.into_iter().find_map(|l| {
+                scales
+                    .into_iter()
+                    .find(|&r| l * r == period)
+                    .map(|r| (l, r))
+            }) {
+                a.lea(eax, ptr(rdx + rdx * (left as i32 - 1)))?;
+                a.lea(eax, ptr(rax + rax * (right as i32 - 1)))?;
+            } else if scales.contains(&period) {
+                a.lea(eax, ptr(rdx + rdx * (period as i32 - 1)))?;
+            } else {
+                a.imul_3(eax, edx, period as i32)?;
+            }
+            a.sub(r8d, eax)?;
         }
-        a.sub(r8d, eax)?;
+        a.set_label(&mut partial)?;
     }
     let mut rows = a.create_label();
     // Reserve four signed fields per row. Narrow rows fit more residues
@@ -166,6 +202,29 @@ pub(super) fn emit(
     }
     a.db(&table)?;
     Ok(true)
+}
+
+// Compose (state -> m * state + polynomial) by squaring. Only the
+// observed count is constant. The input remains a runtime variable.
+fn specialize(p: &Prefixes, initial: i32, multiplier: i32, n: usize) -> [i32; 3] {
+    let period = p.rows.len();
+    let mut q = n / period;
+    let r = n % period;
+    let apply = |m: i32, x: [i32; 3], y: [i32; 3]| {
+        std::array::from_fn(|i| m.wrapping_mul(x[i]).wrapping_add(y[i]))
+    };
+    let mut state = [initial, 0, 0];
+    let mut m = multiplier.wrapping_pow(period as u32);
+    let mut offset = p.full;
+    while q != 0 {
+        if q & 1 != 0 {
+            state = apply(m, state, offset);
+        }
+        offset = apply(m, offset, offset);
+        m = m.wrapping_mul(m);
+        q >>= 1;
+    }
+    apply(multiplier.wrapping_pow(r as u32), state, p.rows[r])
 }
 
 // If each term contributes the same multiple of the input and at most
@@ -433,10 +492,45 @@ fn reciprocal_is_exact_at_quotient_boundaries() {
         for q in [0, 1, 12345, u32::MAX as u64, u64::MAX / d as u64] {
             for delta in -1..=1 {
                 let n = q.wrapping_mul(d as u64).wrapping_add_signed(delta);
-                assert_eq!(
-                    ((n as u128 * magic as u128) >> (64 + shift)) as u64,
-                    n / d as u64
-                );
+                let quotient = ((n as u128 * magic as u128) >> (64 + shift)) as u64;
+                assert_eq!(quotient, n / d as u64);
+                if (d + 1).is_power_of_two() {
+                    let remainder = (n as u32).wrapping_add(quotient as u32) & d as u32;
+                    assert_eq!(u64::from(remainder), n % d as u64);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn guarded_coefficients_preserve_partial_periods_and_overflow() {
+        for multiplier in [1i32, 0, 3, -7, i32::MAX] {
+            let mut full = [0i32; 3];
+            let mut rows = vec![];
+            let terms = [[1, 2, 3], [i32::MAX, -2, 8], [9, 0, -77]];
+            for term in terms {
+                rows.push(full);
+                full =
+                    std::array::from_fn(|i| full[i].wrapping_mul(multiplier).wrapping_add(term[i]));
+            }
+            let p = Prefixes {
+                arg: Some(0),
+                full,
+                rows,
+            };
+            let mut expected = [-15, 0, 0];
+            for n in 0..=1024 {
+                assert_eq!(specialize(&p, -15, multiplier, n), expected);
+                expected = std::array::from_fn(|i| {
+                    expected[i]
+                        .wrapping_mul(multiplier)
+                        .wrapping_add(terms[n % 3][i])
+                });
             }
         }
     }

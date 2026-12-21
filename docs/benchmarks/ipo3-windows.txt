@@ -1,0 +1,186 @@
+Round 1 simd
+avx2 win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+kernel       length       Steel-O2       Steel-O3        Rust-O3   ns/call
+sum               3           5.47           2.58           3.32
+sum              16          17.28           3.01           4.71
+sum             127          84.91           7.36           9.12
+sum            4096        1847.46         115.87         157.28
+sum           65536       31237.89        2710.45        4263.57
+sum            4096        1851.68         102.59         108.26   aligned
+sum           65536       30082.03        2501.76        2297.12   aligned
+dot               3           5.54           2.84           3.53
+dot              16          20.26           3.28           5.30
+dot             127         108.98          11.37          11.71
+dot            4096        3018.12         216.75         253.05
+dot           65536       37505.47        3403.91        4073.58
+dot            4096        2841.72         162.07         174.26   aligned
+dot           65536       38194.53        2836.13        3307.47   aligned
+positive          3           5.70           2.24           2.89
+positive         16          21.95           2.41           5.10
+positive        127         154.85           7.94          10.43
+positive       4096        5616.31         176.51         206.81
+positive      65536       85073.44        3441.85        4900.20
+positive       4096        5065.33         151.76         152.24   aligned
+positive      65536       66591.41        2812.45        2777.93   aligned
+Round 1 suite
+avx2 win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+loop            n     steel_ns      rust_ns   grouped_ns    prefix_ns   matched_ns
+cycle4          4         1.77         1.81         3.75         2.04         1.87
+cycle4         64         1.72         9.72         3.19         1.99         1.62
+cycle4       4096         1.64       295.01         3.66         1.87         1.82
+cycle4      65536         1.87      5545.75         4.11         2.36         1.95
+mixed           4         2.33         9.80        12.16         7.01         2.92
+mixed          64         2.84       111.81        32.04         7.78         3.04
+mixed        4096         2.71      6106.93        29.50         7.25         2.75
+mixed       65536         2.61     93579.69        28.54         6.14         2.79
+feedback        4         2.01         2.38         2.72         2.67         2.30
+feedback       64         2.28        26.05         4.85         3.23         2.56
+feedback     4096         3.51      3966.11        11.82         4.50         4.19
+feedback    65536         4.43     65045.31        16.66         5.26         4.53
+branch          4         2.79         6.33            -            -         3.21
+branch         64        30.94        46.30            -            -        30.70
+branch       4096      2292.85      2694.53            -            -      2610.28
+branch      65536     34310.16     42344.53            -            -     41407.03
+small          steel_ns      rust_ns
+add               1.154        0.999
+smaller           1.183        1.098
+score             1.208        1.179
+Round 2 simd
+avx2 win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+kernel       length       Steel-O2       Steel-O3        Rust-O3   ns/call
+sum               3           5.51           2.58           3.47
+sum              16          17.73           3.01           4.83
+sum             127          82.80           7.51           9.98
+sum            4096        2045.31         119.61         160.87
+sum           65536       28575.39        2681.15        3983.45
+sum            4096        1555.42          84.30          84.20   aligned
+sum           65536       22974.61        1902.08        1916.31   aligned
+dot               3           4.47           2.29           2.87
+dot              16          15.40           2.59           4.50
+dot             127         100.12           8.83          10.12
+dot            4096        2472.61         186.22         213.95
+dot           65536       35550.78        3939.26        3907.32
+dot            4096        3143.36         181.15         191.17   aligned
+dot           65536       54063.28        4193.07        4618.21   aligned
+positive          3           6.61           2.52           3.35
+positive         16          21.21           2.62           5.95
+positive        127         138.57           7.93          10.74
+positive       4096        5188.96         145.35         197.62
+positive      65536       78898.44        2590.67        4207.76
+positive       4096        4883.98         153.42         140.29   aligned
+positive      65536       87271.88        3603.47        3529.35   aligned
+Round 2 suite
+avx2 win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+loop            n     steel_ns      rust_ns   grouped_ns    prefix_ns   matched_ns
+cycle4          4         1.84         1.96         4.08         2.25         1.82
+cycle4         64         1.82        11.16         3.67         2.05         1.86
+cycle4       4096         1.48       283.97         3.00         1.98         1.53
+cycle4      65536         1.65      4235.50         2.99         1.92         1.54
+mixed           4         2.28         9.50         9.74         7.27         2.98
+mixed          64         2.85       106.47        28.22         7.53         2.87
+mixed        4096         3.95      6719.14        31.50         7.54         3.03
+mixed       65536         2.84     98915.62        28.61         7.44         2.80
+feedback        4         2.53         2.76         3.03         3.64         2.67
+feedback       64         2.81        29.97         5.52         3.22         2.72
+feedback     4096         3.06      3305.47         9.99         3.93         3.70
+feedback    65536         3.62     60164.84        13.27         4.30         3.81
+branch          4         2.52         5.39            -            -         2.56
+branch         64        33.58        53.53            -            -        31.37
+branch       4096      2830.42      3358.89            -            -      3094.92
+branch      65536     43975.00     52225.00            -            -     50681.25
+small          steel_ns      rust_ns
+add               1.540        1.455
+smaller           1.433        1.347
+score             1.350        1.331
+Round 3 simd
+avx2 win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+kernel       length       Steel-O2       Steel-O3        Rust-O3   ns/call
+sum               3           5.20           2.71           3.77
+sum              16          19.42           3.14           5.03
+sum             127          78.65           7.44           9.47
+sum            4096        1623.61          98.78         137.16
+sum           65536       26609.77        2283.67        3582.57
+sum            4096        1919.82         110.52         108.62   aligned
+sum           65536       28781.25        2328.71        2212.35   aligned
+dot               3           5.77           2.93           3.70
+dot              16          18.58           3.21           5.15
+dot             127          89.41          10.44          10.01
+dot            4096        3271.14         227.62         290.64
+dot           65536       52667.19        4643.85        6063.09
+dot            4096        3157.67         201.55         196.84   aligned
+dot           65536       51360.94        3697.71        4340.33   aligned
+positive          3           6.60           2.61           3.51
+positive         16          24.82           2.95           6.09
+positive        127         168.46           9.63          12.03
+positive       4096        5394.82         163.97         195.59
+positive      65536       88921.88        3223.29        5048.24
+positive       4096        5485.94         148.76         163.20   aligned
+positive      65536       82014.06        2989.79        3147.75   aligned
+Round 3 suite
+avx2 win32 x64 rustc 1.99.0 (b940084d7 2026-09-28)
+loop            n     steel_ns      rust_ns   grouped_ns    prefix_ns   matched_ns
+cycle4          4         1.91         2.04         3.70         2.08         1.80
+cycle4         64         1.87        10.92         3.78         2.22         1.88
+cycle4       4096         1.61       335.69         3.62         2.09         1.78
+cycle4      65536         1.86      5009.57         3.78         2.18         1.88
+mixed           4         1.81         8.28         7.97         5.80         2.30
+mixed          64         2.26        86.54        22.60         5.63         2.24
+mixed        4096         2.12      4784.18        20.88         6.36         2.27
+mixed       65536         2.01     81211.72        25.25         5.64         2.28
+feedback        4         2.03         2.40         2.46         2.71         2.25
+feedback       64         2.35        26.49         4.89         3.39         2.97
+feedback     4096         3.25      3815.04        10.70         3.87         3.38
+feedback    65536         3.56     49771.09        15.15         3.92         3.70
+branch          4         2.34         5.85            -            -         2.71
+branch         64        30.16        48.06            -            -        33.04
+branch       4096      2046.34      2705.18            -            -      2585.94
+branch      65536     33685.16     41629.30            -            -     42832.03
+small          steel_ns      rust_ns
+add               1.133        0.946
+smaller           1.142        1.085
+score             1.321        0.926
+
+| Case | Time saved by Steel (%) | Rounds with lower time |
+| --- | ---: | ---: |
+| sum 3 | 25.6 | 3 |
+| sum 16 | 37.6 | 3 |
+| sum 127 | 21.4 | 3 |
+| sum 4096 | 26.3 | 3 |
+| sum 65536 | 36.3 | 3 |
+| sum 4096 aligned | -0.1 | 1 |
+| sum 65536 aligned | -5.3 | 1 |
+| dot 3 | 20.2 | 3 |
+| dot 16 | 38.1 | 3 |
+| dot 127 | 2.9 | 2 |
+| dot 4096 | 14.3 | 3 |
+| dot 65536 | 16.4 | 2 |
+| dot 4096 aligned | 5.2 | 2 |
+| dot 65536 aligned | 14.3 | 3 |
+| positive 3 | 24.8 | 3 |
+| positive 16 | 52.7 | 3 |
+| positive 127 | 23.9 | 3 |
+| positive 4096 | 16.2 | 3 |
+| positive 65536 | 36.2 | 3 |
+| positive 4096 aligned | 0.3 | 2 |
+| positive 65536 aligned | -1.2 | 1 |
+| cycle4 4 | -1.1 | 1 |
+| cycle4 64 | 0.5 | 2 |
+| cycle4 4096 | 9.6 | 3 |
+| cycle4 65536 | 1.1 | 2 |
+| mixed 4 | 21.3 | 3 |
+| mixed 64 | 0.7 | 2 |
+| mixed 4096 | 1.5 | 2 |
+| mixed 65536 | 6.5 | 2 |
+| feedback 4 | 9.8 | 3 |
+| feedback 64 | 10.9 | 2 |
+| feedback 4096 | 16.2 | 3 |
+| feedback 65536 | 3.8 | 3 |
+| branch 4 | 13.1 | 3 |
+| branch 64 | -0.8 | 1 |
+| branch 4096 | 12.2 | 3 |
+| branch 65536 | 17.1 | 3 |
+| add | -15.5 | 0 |
+| smaller | -6.4 | 0 |
+| score | -2.5 | 0 |
+
+Steel lower in 32/40 median comparisons, 22 in all rounds. Rust lower in 8 median comparisons.

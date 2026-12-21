@@ -1427,3 +1427,150 @@ fn invalid_structured_programs_stop_before_emission() {
         }
     }
 }
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn profile_feedback_preserves_fused_results_fallbacks_and_bounds_traps() {
+    let dir = TestDirectory::new();
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let input = examples.join("fusion.stl");
+    let profile = dir.join("training.pgo");
+    let build = |mode: &str, cpu: &str| {
+        let object = dir.join(&format!("{mode}.obj"));
+        let mut build = cli();
+        build
+            .args(["build", "--emit=obj", "-O3", "--cpu", cpu])
+            .arg(&input)
+            .arg("-o")
+            .arg(&object);
+        match mode {
+            "train" => {
+                build.arg("--profile-generate");
+            }
+            "hot" => {
+                build.arg("--profile-use").arg(&profile);
+            }
+            _ => {}
+        }
+        successful(&mut build);
+        let bytes = fs::read(&object).unwrap();
+        let object_file = object::File::parse(&*bytes).unwrap();
+        assert_eq!(
+            object_file
+                .symbols()
+                .any(|s| s.is_undefined() && s.name() == Ok("__steel_profile_v1")),
+            mode == "train"
+        );
+        let executable = dir.join(&format!("{mode}{}", std::env::consts::EXE_SUFFIX));
+        let mut driver = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+        if mode == "train" {
+            driver.args(["--cfg", "training"]);
+        }
+        successful(
+            driver
+                .arg(examples.join("profile.rs"))
+                .arg("--edition=2024")
+                .arg("-C")
+                .arg(format!("link-arg={}", object.display()))
+                .arg("-o")
+                .arg(&executable),
+        );
+        (
+            executable,
+            object_file
+                .symbols()
+                .find(|s| s.name() == Ok("recurrence"))
+                .and_then(|s| s.section_index())
+                .map(|idx| {
+                    use object::{Object as _, ObjectSection};
+                    object_file
+                        .section_by_index(idx)
+                        .unwrap()
+                        .data()
+                        .unwrap()
+                        .to_vec()
+                })
+                .unwrap(),
+        )
+    };
+    let (train, _) = build("train", "native");
+    let samples = String::from_utf8(successful(&mut Command::new(train)).stdout).unwrap();
+    assert!(samples.starts_with("steel-pgo-v1"));
+    for row in [
+        "combined 32 72",
+        "nested 17 4",
+        "paired 32 36",
+        "recurrence 32 36",
+        "total 32 144",
+    ] {
+        assert!(samples.lines().any(|s| s == row), "{samples}");
+    }
+    fs::write(&profile, samples).unwrap();
+    let (generic, _) = build("generic", "generic");
+    successful(&mut Command::new(generic));
+    let (base, normal_text) = build("base", "native");
+    successful(&mut Command::new(base));
+    let (hot, hot_text) = build("hot", "native");
+    assert_ne!(normal_text, hot_text);
+    successful(&mut Command::new(&hot));
+    let status = Command::new(hot)
+        .arg("--trap")
+        .current_dir(&dir.0)
+        .status()
+        .unwrap();
+    #[cfg(windows)]
+    assert_eq!(status.code(), Some(0xc000001du32 as i32));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(matches!(status.signal(), Some(4 | 5)));
+    }
+}
+
+#[test]
+fn rejects_malformed_profiles_and_incompatible_modes_before_emitting() {
+    let dir = TestDirectory::new();
+    let input = fixture("program.stl");
+    let output = dir.join("bad.obj");
+    let path = dir.join("bad.pgo");
+    for args in [
+        &["--profile-generate", "--emit=obj", "-O2"][..],
+        &["--profile-generate", "-O3"],
+        &["--agent", "--profile-use=x", "-O3"],
+        &["--profile-generate", "--profile-use=x", "--emit=obj", "-O3"],
+        &["--target=wasm32-wasip1", "--profile-generate", "-O3"],
+    ] {
+        let status = cli()
+            .arg("build")
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(status.status.code(), Some(2));
+    }
+    for s in [
+        "bad".to_owned(),
+        "steel-pgo-v1\nnot_defined 32 10".to_owned(),
+        "x".repeat(1048577),
+    ] {
+        fs::write(&path, s).unwrap();
+        let result = cli()
+            .args(["build", "--emit=obj", "-O3", "--message-format=json"])
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .arg(format!("--profile-use={}", path.display()))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let error: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(error["code"], "E4018");
+    }
+    assert!(!output.exists());
+}

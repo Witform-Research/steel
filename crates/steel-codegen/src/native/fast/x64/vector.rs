@@ -59,17 +59,24 @@ fn classify(p: &Plan, id: Id) -> Option<(usize, Term)> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Address {
+    Indexed,
+    Fixed(i32),
+    Batch(i32),
+}
+
 impl Term {
     fn accumulate(
         self,
         a: &mut CodeAssembler,
         base: AsmRegister64,
-        disp: Option<i32>,
+        disp: Address,
         sum: AsmRegisterYmm,
     ) -> Encoded<()> {
         let address = |base: AsmRegister64| match disp {
-            Some(d) => ymmword_ptr(base + d),
-            None => ymmword_ptr(base + r9 * 4),
+            Address::Fixed(d) | Address::Batch(d) => ymmword_ptr(base + d),
+            Address::Indexed => ymmword_ptr(base + r9 * 4),
         };
         let src = address(base);
         match self {
@@ -79,7 +86,13 @@ impl Term {
                 if other == base {
                     a.vpmulld(ymm4, ymm4, ymm4)?;
                 } else {
-                    a.vpmulld(ymm4, ymm4, address(other))?;
+                    // Only the large loop uses constant displacements with
+                    // a delta cursor. Short and profiled paths keep two bases.
+                    let rhs = match disp {
+                        Address::Batch(d) => ymmword_ptr(other + base + d),
+                        _ => address(other),
+                    };
+                    a.vpmulld(ymm4, ymm4, rhs)?;
                 }
             }
             Self::Positive => a.vpmaxsd(ymm4, ymm5, src)?,
@@ -142,7 +155,7 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     }
 
     if let Some(kernel) = mixed {
-        kernel.emit(a, subtract)?;
+        kernel.emit(a, subtract, p.hot_len)?;
         if guard {
             a.set_label(&mut trap)?;
             a.ud2()?;
@@ -170,6 +183,30 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     if matches!(term, Term::Positive | Term::Negative) {
         a.vpxor(ymm5, ymm5, ymm5)?;
     }
+    // An observed trip count never establishes safety. All descriptors
+    // have already been checked, and this is a full-width equality test.
+    if let Some(n) = p.hot_len.filter(|&n| (8..=64).contains(&n) && n % 8 == 0) {
+        let mut general = a.create_label();
+        a.cmp(r8, n)?;
+        a.jne(general)?;
+        if n >= 16 {
+            a.vpxor(ymm1, ymm1, ymm1)?;
+        }
+        for i in 0..n / 8 {
+            term.accumulate(
+                a,
+                base,
+                Address::Fixed(32 * i),
+                if i % 2 == 0 { ymm0 } else { ymm1 },
+            )?;
+        }
+        if n >= 16 {
+            a.vpaddd(ymm0, ymm0, ymm1)?;
+        }
+        a.mov(r9d, n)?;
+        a.jmp(reduce)?;
+        a.set_label(&mut general)?;
+    }
     a.cmp(r8, 64)?;
     a.jb(vectors)?;
     // For large inputs align the first stream without ever rounding an
@@ -180,7 +217,7 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     a.neg(r10d)?;
     a.and(r10d, 31)?;
     a.je(setup)?;
-    term.accumulate(a, base, None, ymm0)?;
+    term.accumulate(a, base, Address::Indexed, ymm0)?;
     a.mov(r9d, r10d)?;
     a.shr(r9d, 2)?;
     a.vmovd(xmm4, r9d)?;
@@ -207,28 +244,31 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     for sum in [ymm1, ymm2, ymm3] {
         a.vpxor(sum, sum, sum)?;
     }
-    a.set_label(&mut batch)?;
-    let advance = |a: &mut CodeAssembler| -> Encoded<()> {
-        a.sub(base, -128)?;
-        if let Term::Product(other) = term
-            && other != base
-        {
-            a.sub(other, -128)?;
-        }
-        Ok(())
+    // Keep the distance between the two cursors constant during full
+    // batches. x86 effective addresses add it back before every load.
+    let second = match term {
+        Term::Product(other) if other != base => Some(other),
+        _ => None,
     };
-    advance(a)?;
+    if let Some(other) = second {
+        a.sub(other, base)?;
+    }
+    a.set_label(&mut batch)?;
+    a.sub(base, -128)?;
     for (j, sum) in [ymm0, ymm1, ymm2, ymm3]
         .into_iter()
         .cycle()
         .take(8)
         .enumerate()
     {
-        term.accumulate(a, base, Some(32 * j as i32 - 128), sum)?;
+        term.accumulate(a, base, Address::Batch(32 * j as i32 - 128), sum)?;
     }
-    advance(a)?;
+    a.sub(base, -128)?;
     a.dec(r10)?;
     a.jne(batch)?;
+    if let Some(other) = second {
+        a.add(other, base)?;
+    }
     a.vpaddd(ymm0, ymm0, ymm1)?;
     a.vpaddd(ymm2, ymm2, ymm3)?;
     a.vpaddd(ymm0, ymm0, ymm2)?;
@@ -237,7 +277,7 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     a.and(r10, -8)?;
     a.je(reduce)?;
     a.set_label(&mut group)?;
-    term.accumulate(a, base, None, ymm0)?;
+    term.accumulate(a, base, Address::Indexed, ymm0)?;
     a.add(r9, 8)?;
     a.cmp(r9, r10)?;
     a.jb(group)?;

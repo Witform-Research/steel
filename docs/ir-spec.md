@@ -82,6 +82,18 @@ A helper may have at most six parameters, six blocks and 64 value IDs. The cost 
 
 For native `-O3`, the selector examines verified, simplified SSA before the portable periodic rewrite. `emit-mir --opt` still prints the portable graph. All variants retain the original signature. The selector works on complete functions returning `i32` with parameters drawn from `i32`, `usize` and shared `&[i32]`. The analysis limits functions to 48 blocks, 512 value IDs, 96 expression nodes and a bounded walk. Unsupported or over-budget functions use ordinary lowering.
 
+### Reduction fusion
+
+The [module selector](../crates/steel-codegen/src/native/fast/fusion.rs) visits callees before callers using a worklist. Each call site adds one dependency. A rejected callee or a recursive component leaves dependent functions on the regular path. A straight-line wrapper can import up to eight summaries. The compiler remaps formal to actual arguments, imports only live expression nodes and interns identical loads and operators. The node budget applies to the entire composed expression.
+
+A slice reduction summary represents `initial + sum(term(i), i = 0 .. a.len())` over wrapping i32 values. The initial value must be constant. The only checked descriptor must be the one supplying the length. Two summaries can combine by addition or subtraction if both resolve to the same caller slice. A constant can shift the initial value or scale both the initial value and the term. Subtracting an identical contribution cancels it. The descriptor proof remains independent of algebraic simplification. A product of two reductions, a data-dependent read, division, an unknown call or an observable write prevents composition.
+
+For adjacent loops the selector proves zero start, unit step, identical length and unconditional read checks separately for each loop. Only the first sum may pass unchanged around the second backedge. Neither its partial value nor the first index may participate in the second update. Temporary SSA bindings are discarded at each exit. Only the final linear combination can merge the terms. This preserves empty-slice results and overflow modulo 2^32. See [the example](../examples/fusion.stl) for both local and cross-function fusion.
+
+### Guarded length specialization
+
+A histogram can nominate one trip count per function. No profile entry supplies a proof. The x86-64 emitter compares the full runtime length against a nonnegative signed 32-bit immediate. Unequal inputs execute the normal path. For AVX2 the comparison follows all required slice checks. The specialized path unrolls complete vectors of eight i32 values, up to 64 elements for simple terms and 32 for scheduled expressions. Other counts keep the standard vector loop and scalar tail. For eligible periodic polynomials, binary composition precomputes the full periods and applies the remaining prefix at compilation time. Runtime scalar inputs still participate in evaluating the polynomial. The general path handles every other count.
+
 ### Predication and SIMD
 
 An eligible conditional has two paths that return a value or feed the loop header. Comparisons use signed `i32` ordering. The selector may evaluate both sides only for total expressions using wrapping addition, subtraction, multiplication, comparisons and selection. Calls, observable writes, variable division and conditional slice reads prevent this transformation. A shared addition or subtraction can be factored out of a selection. When the comparison depends on the accumulator, updates stay ordered. Short periodic conditional loops can unroll one period and select each remaining update in order.
@@ -91,6 +103,8 @@ Slice reductions start at index zero, use `i < n` with an invariant unsigned lim
 The baseline Cranelift vector loop uses four independent `i32x4` accumulators for groups of 16 elements. A second loop takes complete groups of four. Both round their upper limit down before loading, so a vector never extends past the checked range. Loads require no SIMD alignment. Two lane shuffles and additions combine the partial sums. Zero to three final elements execute as scalars. Reassociation is valid modulo 2^32 for independent additive terms, including a dot product. Floating point and general loop-carried state are excluded. Predication is a performance choice and makes no constant-time guarantee.
 
 ### AVX2 reductions and register use
+
+During full 64-element dot-product batches the second cursor holds the byte difference between the two bases. An x86 address calculation adds that difference to the first cursor and the current displacement. The second absolute address is restored for the tail. Both input lengths are checked before this step. No ordering, alignment or disjointness of the two input slices is assumed.
 
 On supported x86-64 hosts, `--cpu=native` and `--cpu=avx2` permit eight-lane integer reductions. Both implementations read slice descriptors in the first two integer ABI positions. Products use the low 32 bits of each lane. Comparisons use signed order. A specialized path handles sums, products and selection of an input or zero. A second path schedules expressions over multiple operands.
 

@@ -26,6 +26,8 @@ The release build includes `steel-verify`. The runner requires this independent 
 
 ## Performance
 
+On x86-64, native `-O3` can [fuse independent reductions](examples/fusion.stl) over a shared slice, including calls through intermediate functions. Optional [profile feedback](docs/performance.md#training-a-native-object) specializes frequent loop lengths. The host records training observations. Generated code checks the actual length before taking a specialized path.
+
 Native `-O3` inlines small pure integer helpers. On x86-64 it can vectorize checked `i32` slice reductions, including [squared differences, deviations and weighted sums](examples/kernels.stl). Optimized builds also combine repeating sums and affine recurrences. Other patterns keep the regular compiler path. The restricted agent profile continues to run in metered WebAssembly.
 
 Build and compare the [slice examples](examples/simd.stl) and periodic loops against optimized Rust, including controls with the same mathematical transformations.
@@ -43,6 +45,7 @@ target/release/stl build examples/simd.stl -O3 --cpu=native --emit=obj -o simd.o
 node scripts/bench-report.mjs --avx2
 node scripts/bench-report.mjs docs/benchmarks/inline1-windows.txt
 node scripts/bench-kernels.mjs --avx2
+node scripts/bench-fusion.mjs --avx2
 ```
 
 The 40-case report enables AVX2 for both Steel and Rust. The separate kernel benchmark compares two Steel builds. See [measurements and limitations](docs/performance.md) for timings, short [leaf functions](examples/small.stl) and the cases Rust wins.

@@ -16,6 +16,8 @@ Usage
   stl emit-mir <file.stl> [--opt]
   stl build <file.stl> -o <output> [--target native|wasm32-wasip1] [--cpu generic|native|avx2] [-O0|-O1|-O2|-O3] [--emit obj|exe|wasm] [--message-format human|json] [--agent]
 
+Native x86-64 -O3 supports --profile-generate (object with __steel_profile_v1 callback)
+or --profile-use <histogram> for guarded length specialization.
 --agent selects closed Wasm with i32 inputs and result, no imports and a fixed execution budget.
 Native builds default to an executable and require a system linker.
 At -O3, --cpu=native permits AVX2 on supported hosts. --cpu=avx2 requires it.
@@ -36,6 +38,12 @@ enum MessageFormat {
 }
 
 #[derive(Debug)]
+enum Profile {
+    Generate,
+    Use(PathBuf),
+}
+
+#[derive(Debug)]
 enum Action {
     Check {
         source: PathBuf,
@@ -52,6 +60,7 @@ enum Action {
         target: Target,
         optimization: OptimizationLevel,
         cpu: NativeCpu,
+        profile: Option<Profile>,
         emit: Emit,
         message_format: MessageFormat,
         agent: bool,
@@ -125,7 +134,12 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Action, St
     let mut source = None;
     let mut filtered = Vec::new();
     while let Some(arg) = args.next() {
-        if command == "build" && matches!(arg.as_str(), "-o" | "--target" | "--emit" | "--cpu") {
+        if command == "build"
+            && matches!(
+                arg.as_str(),
+                "-o" | "--target" | "--emit" | "--cpu" | "--profile-use"
+            )
+        {
             let value = args
                 .next()
                 .ok_or_else(|| format!("missing value after {arg}"))?;
@@ -168,6 +182,7 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Action, St
                 Target::Native
             };
             let mut cpu = None;
+            let mut profile = None;
             let mut optimization = OptimizationLevel::O0;
             let mut emit = None;
             while let Some(argument) = arguments.next() {
@@ -183,6 +198,21 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Action, St
                             .next()
                             .ok_or_else(|| "missing target value".to_owned())?;
                         target = parse_target(&value)?;
+                    }
+                    "--profile-generate" if profile.is_none() => profile = Some(Profile::Generate),
+                    _ if profile.is_none()
+                        && (argument == "--profile-use"
+                            || argument.starts_with("--profile-use=")) =>
+                    {
+                        let value = if let Some(path) = argument.strip_prefix("--profile-use=") {
+                            path.to_owned()
+                        } else {
+                            arguments.next().ok_or("missing profile path")?
+                        };
+                        if value.is_empty() {
+                            return Err("missing profile path".into());
+                        }
+                        profile = Some(Profile::Use(value.into()));
                     }
                     "--cpu" => {
                         let value = arguments
@@ -230,12 +260,21 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Action, St
             ) {
                 return Err("the selected emit kind does not match the target".to_owned());
             }
+            if profile.is_some()
+                && (target != Target::Native || optimization != OptimizationLevel::O3)
+            {
+                return Err("profiling requires native -O3".into());
+            }
+            if matches!(profile, Some(Profile::Generate)) && emit != Emit::Object {
+                return Err("--profile-generate requires --emit=obj".into());
+            }
             Ok(Action::Build {
                 source,
                 output,
                 target,
                 optimization,
                 cpu: cpu.unwrap_or_default(),
+                profile,
                 emit,
                 message_format,
                 agent,
@@ -391,6 +430,7 @@ fn run(action: Action) -> u8 {
             target,
             optimization,
             cpu,
+            profile,
             emit,
             agent,
             ..
@@ -414,7 +454,27 @@ fn run(action: Action) -> u8 {
             let compiled = if agent {
                 steel_codegen::compile_agent(&mir, &interner, &options)
             } else {
-                steel_codegen::compile_for_cpu(&mir, &interner, &options, cpu)
+                use steel_codegen::{PROFILE_LIMIT, Pgo};
+                let mut text = String::new();
+                let profile = match profile {
+                    Some(Profile::Generate) => Pgo::Generate,
+                    Some(Profile::Use(path)) => {
+                        if let Err(error) = fs::File::open(&path).and_then(|f| {
+                            f.take(PROFILE_LIMIT as u64 + 1).read_to_string(&mut text)
+                        }) {
+                            let diagnostic = Diagnostic::error(
+                                "E4018",
+                                format!("cannot read profile {}: {error}", path.display()),
+                                Span::empty(file, 0),
+                            );
+                            render_errors(&[diagnostic], &sources, message_format);
+                            return 1;
+                        }
+                        Pgo::Use(&text)
+                    }
+                    None => Pgo::Off,
+                };
+                steel_codegen::compile_profiled(&mir, &interner, &options, cpu, profile)
             };
             let bytes = match compiled {
                 Ok(bytes) => bytes,
