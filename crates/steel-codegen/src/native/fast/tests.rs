@@ -395,3 +395,79 @@ fn profile_guard_checks_the_full_length_after_all_slice_guards() {
     assert!(bounds < guard && guard < first);
     assert_eq!(code[guard + 1].mnemonic(), Mnemonic::Jne);
 }
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn native_select_and_cycle_reuse_flags_without_a_branch() {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic as M};
+    let p = program(
+        "fn choose(x:i32,y:i32)->i32{if x<y{x*3+y}else{x-y*2}}
+        fn shifted(seed:i32,n:usize)->i32{
+            let a=[seed,seed+1,seed-1,seed+2];
+            let mut i:usize=0;let mut s=0;
+            while i<n{s=s+a[i%4];i=i+1;}s
+        }
+        fn same(x:i32)->i32{if x<x{x*3+x}else{x-x*2}}
+        fn nested(x:i32,y:i32)->i32{(if x<y{x*3+y}else{x-y*2})+x}",
+    );
+    let ops = |i: usize| {
+        let f = &p.functions[i];
+        let plan = analyze(f).unwrap();
+        let code = plan.leaf(false, f.span).unwrap().unwrap();
+        Decoder::new(64, &code, DecoderOptions::NONE)
+            .into_iter()
+            .map(|i| i.mnemonic())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ops(0), [M::Lea, M::Lea, M::Sub, M::Cmovge, M::Sub, M::Ret]);
+    assert_eq!(
+        ops(1),
+        [M::Lea, M::Imul, M::Shr, M::And, M::Cmp, M::Adc, M::Ret]
+    );
+    // An aliased argument or a still-live argument requires the
+    // non-destructive expression path.
+    for i in [2, 3] {
+        assert!(ops(i).contains(&M::Cmp));
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn paired_sum_batches_touch_exactly_their_eight_vectors() {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic as M, Register};
+    let p = program(include_str!("../../../../../examples/simd.stl"));
+    let f = &p.functions[0];
+    let code = analyze(f).unwrap().leaf(true, f.span).unwrap().unwrap();
+    let ins: Vec<_> = Decoder::new(64, &code, DecoderOptions::NONE)
+        .into_iter()
+        .take_while(|i| i.mnemonic() != M::Ret)
+        .collect();
+    let end = ins.iter().position(|i| i.mnemonic() == M::Ja).unwrap();
+    let start = ins
+        .iter()
+        .position(|i| i.ip() == ins[end].near_branch_target())
+        .unwrap();
+    assert_eq!(ins[start - 1].mnemonic(), M::Jne);
+    assert_eq!(ins[start - 1].near_branch_target(), ins[start + 9].ip());
+    for block in [start, start + 9] {
+        for j in 0..8 {
+            let load = &ins[block + j];
+            assert_eq!(load.mnemonic(), M::Vpaddd);
+            assert_eq!(load.memory_index(), Register::None);
+            assert_eq!(load.memory_displacement64() as i64, 32 * j as i64 - 128);
+        }
+        let advance = &ins[block + 8];
+        assert_eq!(advance.mnemonic(), M::Add);
+        assert_eq!(advance.immediate32(), 256);
+    }
+    assert_eq!(ins[end - 1].mnemonic(), M::Sub);
+    assert_eq!(ins[end - 1].immediate8(), 2);
+}

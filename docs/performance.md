@@ -17,6 +17,58 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
+## Aligned sums, periodic sums and conditional arithmetic
+
+The following measurements use the original 40-case matrix on Windows x86-64, logical CPU 2 of an Intel Core i5-12450HX. Both compilers target AVX2. Steel uses `-O3 --cpu=avx2`. rustc 1.99.0 uses `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`. The periodic controls use the matching Rust formulas. No profile was supplied. The existing matrix, inputs and scoring scripts are unchanged.
+
+| Build | Steel lower | Rust lower | Tied | Steel lower every round |
+| --- | ---: | ---: | ---: | ---: |
+| [Before tuning, f3e84bb](benchmarks/before-leaves-windows.txt) | 33 | 7 | 0 | 29 |
+| [Run 1](benchmarks/leaves1-windows.txt) | 35 | 5 | 0 | 32 |
+| [Run 2](benchmarks/leaves2-windows.txt) | 36 | 4 | 0 | 28 |
+| [Run 3](benchmarks/leaves3-windows.txt) | 36 | 3 | 1 | 31 |
+
+Across these runs Steel had the lower median in all three runs for **32 of 40** cases and the lower time in all nine rounds for **26 of 40**. It won 313 of 360 paired round comparisons. The counts treat a tie as no win. A round uses the median of nine timed batches. These are measurements on one host without a statistical significance threshold.
+
+| Case | Run 1 | Run 2 | Run 3 | Rounds won |
+| --- | ---: | ---: | ---: | ---: |
+| Aligned sum, 4096 | 3.3% | 3.6% | 5.7% | 9/9 |
+| Aligned sum, 65536 | 2.3% | 2.6% | 2.1% | 8/9 |
+| cycle4, 4 | 13.0% | 13.0% | 11.6% | 9/9 |
+| cycle4, 64 | 13.2% | 12.3% | 13.2% | 9/9 |
+| cycle4, 4096 | 13.0% | 13.5% | 13.2% | 9/9 |
+| cycle4, 65536 | 14.0% | 13.2% | 12.5% | 9/9 |
+| score | −5.9% | −8.0% | −7.7% | 0/9 |
+
+Percentages are the median of three values of `100 * (1 - Steel time / Rust time)`. Negative values favor Rust. The other case with a lower Rust median on every run was the aligned dot product at 4096 elements. No broad performance claim follows from these microbenchmarks.
+
+### Separate paired test
+
+The [leaf benchmark](../scripts/bench-leaves.mjs) links the previous compiler's output, the candidate output and Rust into one process. The [forward](benchmarks/paired-leaves1-windows.txt) and [reverse](benchmarks/paired-leaves2-windows.txt) runs invert the Steel link order. The driver rotates calls through the same loop, checks results, discards one rotation and reports the median of four further rotations. Absolute timings varied substantially between runs. Compare the columns within a row.
+
+| Workload | Earlier Steel, ns | Tuned Steel, ns | Rust, ns |
+| --- | ---: | ---: | ---: |
+| 65536 aligned on 64 bytes, forward | 2695.215 | 2540.234 | 2581.543 |
+| 65536 aligned on 64 bytes, reverse | 6168.164 | 5925.391 | 6161.719 |
+| score ramp, forward | 4.422 | 3.577 | 3.987 |
+| score ramp, reverse | 4.023 | 3.379 | 3.527 |
+| score varying, forward | 4.045 | 3.237 | 3.328 |
+| score varying, reverse | 3.971 | 3.231 | 3.265 |
+
+The tuned `score` used six instructions and 14 bytes on Windows, down from eight instructions and 20 bytes. The direct test measured 16–19% lower time for the ramp against earlier Steel. Its ranking against Rust changed between harnesses. Call overhead, code placement and clock variation matter at these durations. The paired test also showed small regressions at length 127 for `sum`. It is separate from the 40-case score.
+
+I also tested moving the subtraction between the two address calculations. In the [first](benchmarks/schedule-pair1-windows.txt) and [reversed](benchmarks/schedule-pair2-windows.txt) trials the retained order is v1 and the alternative is v2 and v0 respectively. The alternative took 1.145 versus 1.124 ns on the first ramp and 1.153 versus 1.141 ns on the second. The varying input split the result. A [separate 40-case run](benchmarks/schedule-matrix-windows.txt) of the alternative scored 37/40, including wins on unchanged functions, while Rust still led on `score`. The alternate order did not show a repeatable improvement in the direct comparison. It was discarded and is excluded from the nine rounds above.
+
+See [instruction selection](ir-spec.md#arithmetic-in-a-scalar-selection) for the wrapping and bounds arguments. The native ABI test exercises the exported functions directly with overflowing signed comparisons, full-width lengths, offsets and tails. To reproduce, build the release CLI and run
+
+```sh
+node scripts/bench-report.mjs --avx2
+node scripts/bench-consistency.mjs docs/benchmarks/leaves1-windows.txt docs/benchmarks/leaves2-windows.txt docs/benchmarks/leaves3-windows.txt
+node scripts/bench-leaves.mjs
+```
+
+Pass paths to two or more `stl` binaries to `bench-leaves.mjs` to compare versions. The first path is v0. Reverse the paths for the second run. The paired test requires AVX2. Use the same CPU affinity for all runs.
+
 ## Global summaries and loop fusion on Windows x86-64
 
 The [40-case comparison](../scripts/bench-report.mjs) covers the same ten exported functions as before. It provides a regression check. None of these functions contains adjacent reductions or calls to another Steel function. Each run used logical CPU 2 on an Intel Core i5-12450HX with Steel `-O3 --cpu=avx2` and rustc 1.99.0 with `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`. Periodic cases use the Rust column with matching mathematics. A win means a lower median of the three paired round percentages. No threshold for statistical significance is applied.

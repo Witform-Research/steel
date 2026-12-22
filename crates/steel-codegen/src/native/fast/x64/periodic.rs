@@ -268,7 +268,16 @@ fn linear(
             .all(|(i, v)| v[0] == ((i >> shift) as i32) - 1)
         {
             let n = INT[index];
-            a.mov(rax, INPUT[index])?;
+            // Bias the dividend before shifting. For shift <= 4, a
+            // wrap in u64 changes the quotient by a multiple of 2^32.
+            // The carry from CMP then adds back the one before the cut.
+            let bias = initial.wrapping_sub(i32::from(cut != period));
+            let displacement = i64::from(bias) << shift;
+            let folded = i32::try_from(displacement).ok();
+            match folded {
+                Some(d) if d != 0 => a.lea(rax, ptr(INPUT[index] + d))?,
+                _ => a.mov(rax, INPUT[index])?,
+            }
             a.imul_2(x, n)?;
             if coefficient != 1 {
                 a.imul_3(x, x, coefficient)?;
@@ -279,12 +288,12 @@ fn linear(
             if cut != period {
                 a.and(n, period as i32 - 1)?;
                 a.cmp(n, cut as i32)?;
-                // CF is one before the cut, zero at and beyond the cut.
-                a.adc(eax, -1)?;
+                a.adc(eax, x)?;
+            } else {
+                a.add(eax, x)?;
             }
-            a.add(eax, x)?;
-            if initial != 0 {
-                a.add(eax, initial)?;
+            if folded.is_none() {
+                a.add(eax, bias)?;
             }
             a.ret()?;
             return Ok(true);

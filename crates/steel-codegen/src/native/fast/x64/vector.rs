@@ -234,40 +234,66 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     a.sub(r8, r9)?;
     a.xor(r9d, r9d)?;
     a.set_label(&mut setup)?;
-    // One iteration consumes four 64-byte cache lines from each stream.
+    // Each batch consumes 256 bytes from each stream.
     // A cursor at the midpoint keeps all eight displacements in signed
     // byte range. The large path starts with >=64 elements (>=249 after
     // peeling). Only enter it for floor(remaining / 64) full batches.
     a.mov(r10, r8)?;
     a.shr(r10, 6)?;
     a.and(r8d, 63)?;
+    if matches!(term, Term::Read) {
+        a.sub(base, -128)?;
+    }
     for sum in [ymm1, ymm2, ymm3] {
         a.vpxor(sum, sum, sum)?;
     }
-    // Keep the distance between the two cursors constant during full
-    // batches. x86 effective addresses add it back before every load.
-    let second = match term {
-        Term::Product(other) if other != base => Some(other),
-        _ => None,
+    let emit_batch = |a: &mut CodeAssembler| -> Encoded<()> {
+        for (j, sum) in [ymm0, ymm1, ymm2, ymm3]
+            .into_iter()
+            .cycle()
+            .take(8)
+            .enumerate()
+        {
+            term.accumulate(a, base, Address::Batch(32 * j as i32 - 128), sum)?;
+        }
+        Ok(())
     };
-    if let Some(other) = second {
-        a.sub(other, base)?;
-    }
-    a.set_label(&mut batch)?;
-    a.sub(base, -128)?;
-    for (j, sum) in [ymm0, ymm1, ymm2, ymm3]
-        .into_iter()
-        .cycle()
-        .take(8)
-        .enumerate()
-    {
-        term.accumulate(a, base, Address::Batch(32 * j as i32 - 128), sum)?;
-    }
-    a.sub(base, -128)?;
-    a.dec(r10)?;
-    a.jne(batch)?;
-    if let Some(other) = second {
-        a.add(other, base)?;
+    if matches!(term, Term::Read) {
+        // Process two full batches per backedge. Enter the second half
+        // directly for an odd count. After SUB 2, JA rejects both zero
+        // (last complete pair) and borrow (last single batch).
+        let mut half = a.create_label();
+        a.test(r10b, 1)?;
+        a.jne(half)?;
+        a.set_label(&mut batch)?;
+        emit_batch(a)?;
+        a.add(base, 256)?;
+        a.set_label(&mut half)?;
+        emit_batch(a)?;
+        a.add(base, 256)?;
+        a.sub(r10, 2)?;
+        a.ja(batch)?;
+        // Return the midpoint cursor to the first unconsumed element.
+        a.add(base, -128)?;
+    } else {
+        // Keep the distance between the two cursors constant during full
+        // batches. x86 effective addresses add it back before every load.
+        let second = match term {
+            Term::Product(other) if other != base => Some(other),
+            _ => None,
+        };
+        if let Some(other) = second {
+            a.sub(other, base)?;
+        }
+        a.set_label(&mut batch)?;
+        a.sub(base, -128)?;
+        emit_batch(a)?;
+        a.sub(base, -128)?;
+        a.dec(r10)?;
+        a.jne(batch)?;
+        if let Some(other) = second {
+            a.add(other, base)?;
+        }
     }
     a.vpaddd(ymm0, ymm0, ymm1)?;
     a.vpaddd(ymm2, ymm2, ymm3)?;

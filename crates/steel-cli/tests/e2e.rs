@@ -1574,3 +1574,59 @@ fn rejects_malformed_profiles_and_incompatible_modes_before_emitting() {
     }
     assert!(!output.exists());
 }
+
+// Call the actual exported leaves. Calling them from a Steel main would
+// also allow the inliner or the module selector to eliminate the calls.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn native_leaves_keep_signed_flags_full_width_counts_and_slice_edges() {
+    let temp = TestDirectory::new();
+    let input = temp.join("arithmetic.stl");
+    let obj = temp.join("arithmetic.o");
+    let exe = temp.join(&format!("arithmetic{}", std::env::consts::EXE_SUFFIX));
+    let mut src = include_str!("../../../examples/small.stl").to_owned();
+    src.push_str(include_str!("../../../examples/simd.stl"));
+    for (name, initial) in [("plain", 0), ("offset", 37), ("large", i32::MAX)] {
+        src.push_str(&format!(
+            "
+        fn {name}(seed:i32,n:usize)->i32{{
+            let a=[seed,seed+1,seed-1,seed+2];
+            let mut i:usize=0; let mut s={initial};
+            while i<n{{s=s+a[i%4];i=i+1;}} s }}"
+        ));
+    }
+    src.push_str(
+        "
+        fn reverse(x:i32,y:i32)->i32{if y<=x{y-x*2}else{x+y*5}}
+        fn equal(x:i32,y:i32)->i32{if x==y{x-y}else{x+y*4}}
+        fn unequal(x:i32,y:i32)->i32{if x!=y{x*2+y}else{x-y*2}}
+        fn same(x:i32)->i32{if x<x{x*3+x}else{x-x*2}}
+        fn difference(a:&[i32])->i32 {
+            let mut s=23;let mut i:usize=0;
+            while i<a.len(){s=s-a[i];i=i+1;}s
+        }",
+    );
+    fs::write(&input, src).unwrap();
+    successful(
+        cli()
+            .args(["build", "--cpu=native", "-O3", "--emit=obj"])
+            .arg(input)
+            .arg("-o")
+            .arg(&obj),
+    );
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    successful(
+        Command::new(rustc)
+            .arg("--edition=2024")
+            .arg(fixture("leaf_abi.rs"))
+            .arg("-C")
+            .arg(format!("link-arg={}", obj.display()))
+            .arg("-o")
+            .arg(&exe),
+    );
+    successful(&mut Command::new(exe));
+}

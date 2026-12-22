@@ -32,7 +32,9 @@ pub(super) fn encode(plan: &Plan, avx2: bool) -> Encoded<Option<Vec<u8>>> {
         Action::Stateful(root) => periodic::stateful(&mut a, plan, root)?,
         Action::Scalar(root) => {
             let mut budget = 12;
-            if !expression(&mut a, plan, root, &[eax, r10d, r11d], &mut budget)? {
+            if !difference_select(&mut a, plan, root)?
+                && !expression(&mut a, plan, root, &[eax, r10d, r11d], &mut budget)?
+            {
                 return Ok(None);
             }
             a.ret()?;
@@ -45,6 +47,95 @@ pub(super) fn encode(plan: &Plan, avx2: bool) -> Encoded<Option<Vec<u8>>> {
     } else {
         Ok(None)
     }
+}
+
+type ConditionalMove = fn(&mut CodeAssembler, AsmRegister32, AsmRegister32) -> Encoded<()>;
+
+fn conditional_move(op: Op, when_true: bool) -> Option<ConditionalMove> {
+    Some(match (op, when_true) {
+        (Op::Less, true) | (Op::GreaterEqual, false) => CodeAssembler::cmovl,
+        (Op::LessEqual, true) | (Op::Greater, false) => CodeAssembler::cmovle,
+        (Op::Greater, true) | (Op::LessEqual, false) => CodeAssembler::cmovg,
+        (Op::GreaterEqual, true) | (Op::Less, false) => CodeAssembler::cmovge,
+        (Op::Equal, true) | (Op::NotEqual, false) => CodeAssembler::cmove,
+        (Op::NotEqual, true) | (Op::Equal, false) => CodeAssembler::cmovne,
+        _ => return None,
+    })
+}
+
+// At the root both input registers die. If one arm is (x - y) or
+// (x - y) - y, use SUB to produce both the difference and exactly the
+// flags of CMP. Factor the last subtraction out of the selection so that
+// nothing between SUB and CMOV clobbers flags. This works for signed
+// overflow too, because signed CMOV tests SF and OF together.
+fn difference_select(a: &mut CodeAssembler, p: &Plan, root: Id) -> Encoded<bool> {
+    let Node::Select(c, yes, no) = p.nodes[root] else {
+        return Ok(false);
+    };
+    let Node::Binary(op, l, r) = p.nodes[c] else {
+        return Ok(false);
+    };
+    let (Node::Arg(i), Node::Arg(j)) = (&p.nodes[l], &p.nodes[r]) else {
+        return Ok(false);
+    };
+    if i == j || *i >= INPUT.len() || *j >= INPUT.len() {
+        return Ok(false);
+    }
+    let (x, y) = (INT[*i], INT[*j]);
+    let (wide_x, wide_y) = (INPUT[*i], INPUT[*j]);
+    // Recognize x - k*y and a*x + b*y in either arm. The latter must
+    // fit two address calculations, including the factored-out suffix.
+    let scale = |id: Id, arg: Id| match p.nodes[id] {
+        _ if id == arg => Some(1),
+        Node::Binary(Op::Multiply, u, v) if u == arg || v == arg => {
+            if let Node::Const(k) = p.nodes[if u == arg { v } else { u }] {
+                Some(k)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    for (diff, other, when_true) in [(yes, no, true), (no, yes, false)] {
+        let Node::Binary(Op::Subtract, left, right) = p.nodes[diff] else {
+            continue;
+        };
+        if left != l {
+            continue;
+        }
+        let Some(k @ (1 | 2)) = scale(right, r) else {
+            continue;
+        };
+        let Node::Binary(Op::Add, u, v) = p.nodes[other] else {
+            continue;
+        };
+        let Some((sx, sy)) = scale(u, l)
+            .zip(scale(v, r))
+            .or_else(|| scale(v, l).zip(scale(u, r)))
+        else {
+            continue;
+        };
+        let sy = sy.wrapping_add(k - 1);
+        if !matches!(sx, 1 | 2 | 3 | 5 | 9) || !matches!(sy, 1 | 2 | 4 | 8) {
+            continue;
+        }
+        let Some(cmov) = conditional_move(op, when_true) else {
+            return Ok(false);
+        };
+        if sx == 1 {
+            a.lea(eax, ptr(wide_x + wide_y * sy))?;
+        } else {
+            a.lea(eax, ptr(wide_x + wide_x * (sx - 1)))?;
+            a.lea(eax, ptr(rax + wide_y * sy))?;
+        }
+        a.sub(x, y)?;
+        cmov(a, eax, x)?;
+        if k == 2 {
+            a.sub(eax, y)?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 // Arguments stay live in their original registers. Only the three
@@ -148,15 +239,10 @@ fn expression(
                 Node::Const(n) => a.cmp(INT[i], n)?,
                 _ => return Ok(false),
             }
-            match op {
-                Op::Less => a.cmovl(out, yes)?,
-                Op::LessEqual => a.cmovle(out, yes)?,
-                Op::Greater => a.cmovg(out, yes)?,
-                Op::GreaterEqual => a.cmovge(out, yes)?,
-                Op::Equal => a.cmove(out, yes)?,
-                Op::NotEqual => a.cmovne(out, yes)?,
-                _ => return Ok(false),
-            }
+            let Some(cmov) = conditional_move(op, true) else {
+                return Ok(false);
+            };
+            cmov(a, out, yes)?;
         }
         _ => return Ok(false),
     }

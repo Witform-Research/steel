@@ -46,6 +46,8 @@ node scripts/bench-report.mjs --avx2
 node scripts/bench-report.mjs docs/benchmarks/inline1-windows.txt
 node scripts/bench-kernels.mjs --avx2
 node scripts/bench-fusion.mjs --avx2
+node scripts/bench-leaves.mjs
+node scripts/bench-consistency.mjs docs/benchmarks/leaves1-windows.txt docs/benchmarks/leaves2-windows.txt docs/benchmarks/leaves3-windows.txt
 ```
 
 The 40-case report enables AVX2 for both Steel and Rust. The separate kernel benchmark compares two Steel builds. See [measurements and limitations](docs/performance.md) for timings, short [leaf functions](examples/small.stl) and the cases Rust wins.
