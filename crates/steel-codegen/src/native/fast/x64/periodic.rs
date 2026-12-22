@@ -37,9 +37,10 @@ pub(super) fn emit(
     let Some(p) = Prefixes::build(plan, term, subtract, multiplier) else {
         return Ok(false);
     };
-    let Some(&x) = p.arg.filter(|&i| i < INPUT.len()).and_then(|i| INT.get(i)) else {
+    let Some(arg) = p.arg.filter(|&i| i < INPUT.len()) else {
         return Ok(false);
     };
+    let x = INT[arg];
     if x == INT[index] {
         return Ok(false);
     }
@@ -146,48 +147,81 @@ pub(super) fn emit(
     // Horner evaluation using the low word of the quotient. The original
     // length has been consumed and a spare volatile register is available.
     let tmp = if input == r9d { ecx } else { r9d };
-    let mut first = true;
-    for k in (0..=2).rev() {
-        if first && p.full[k] == 0 && p.rows.iter().all(|r| r[k] == 0) {
-            continue;
+    let load = |a: &mut CodeAssembler, reg: AsmRegister32, k: usize| match width {
+        1 => a.movsx(reg, byte_ptr(r11 + r8 * 4 + k as i32)),
+        2 => a.movsx(reg, word_ptr(r11 + r8 * 8 + 2 * k as i32)),
+        _ => a.mov(reg, dword_ptr(r11 + r8 + 4 * k as i32)),
+    };
+    // q*P(x) + prefix[r](x). When the leading coefficient is a
+    // signed LEA scale, evaluating P separately costs one multiply
+    // before scaling by q. The prefix no longer depends on q*P.
+    let [constant, linear, leading] = p.full;
+    if matches!(leading.unsigned_abs(), 1 | 2 | 4 | 8) && width < 4 {
+        let negative = leading < 0;
+        let signed = |v: i32| if negative { v.wrapping_neg() } else { v };
+        let wide = if x == edx { r9 } else { INPUT[arg] };
+        let scale = signed(leading);
+        if scale == 2 {
+            a.lea(r10d, ptr(wide + wide + signed(linear)))?;
+        } else {
+            a.lea(r10d, ptr(wide * scale + signed(linear)))?;
         }
-        let out = if first { eax } else { r10d };
-        if !first {
-            a.imul_2(eax, input)?;
+        a.imul_2(r10d, input)?;
+        if constant != 0 {
+            a.add(r10d, signed(constant))?;
         }
-        let load = |a: &mut CodeAssembler, reg: AsmRegister32| match width {
-            1 => a.movsx(reg, byte_ptr(r11 + r8 * 4 + k as i32)),
-            2 => a.movsx(reg, word_ptr(r11 + r8 * 8 + 2 * k as i32)),
-            _ => a.mov(reg, dword_ptr(r11 + r8 + 4 * k as i32)),
-        };
-        match p.full[k] {
-            0 => load(a, out)?,
-            1 => {
-                load(a, out)?;
-                a.add(out, edx)?;
-            }
-            -1 => {
-                load(a, out)?;
-                a.sub(out, edx)?;
-            }
-            -2 => {
-                a.lea(tmp, ptr(rdx + rdx))?;
-                load(a, out)?;
-                a.sub(out, tmp)?;
-            }
-            coefficient => {
-                a.imul_3(out, edx, coefficient)?;
-                load(a, tmp)?;
-                a.add(out, tmp)?;
-            }
+        a.imul_2(r10d, edx)?;
+        load(a, eax, 2)?;
+        a.imul_2(eax, input)?;
+        load(a, tmp, 1)?;
+        a.add(eax, tmp)?;
+        a.imul_2(eax, input)?;
+        load(a, tmp, 0)?;
+        if negative {
+            a.sub(tmp, r10d)?;
+        } else {
+            a.add(tmp, r10d)?;
         }
-        if !first {
-            a.add(eax, r10d)?;
+        a.add(eax, tmp)?;
+    } else {
+        let mut first = true;
+        for k in (0..=2).rev() {
+            if first && p.full[k] == 0 && p.rows.iter().all(|r| r[k] == 0) {
+                continue;
+            }
+            let out = if first { eax } else { r10d };
+            if !first {
+                a.imul_2(eax, input)?;
+            }
+            match p.full[k] {
+                0 => load(a, out, k)?,
+                1 => {
+                    load(a, out, k)?;
+                    a.add(out, edx)?;
+                }
+                -1 => {
+                    load(a, out, k)?;
+                    a.sub(out, edx)?;
+                }
+                -2 => {
+                    a.lea(tmp, ptr(rdx + rdx))?;
+                    load(a, out, k)?;
+                    a.sub(out, tmp)?;
+                }
+                coefficient => {
+                    a.imul_3(out, edx, coefficient)?;
+                    load(a, tmp, k)?;
+                    a.add(out, tmp)?;
+                }
+            }
+            if !first {
+                a.add(eax, r10d)?;
+            }
+            first = false;
         }
-        first = false;
-    }
-    if first {
-        a.xor(eax, eax)?;
+        if first {
+            a.xor(eax, eax)?;
+        }
     }
     if *initial != 0 {
         a.add(eax, *initial)?;

@@ -5,14 +5,22 @@ struct View(*const i32, usize);
 
 unsafe extern "C" {
     fn score(x: i32, y: i32) -> i32;
+    fn wide_scale(x: i32, y: i32) -> i32;
+    fn factored(x: i32, y: i32) -> i32;
+    fn alt_scale(x: i32, y: i32) -> i32;
     fn reverse(x: i32, y: i32) -> i32;
     fn equal(x: i32, y: i32) -> i32;
     fn unequal(x: i32, y: i32) -> i32;
     fn same(x: i32) -> i32;
+    fn poly1(n: usize, x: i32) -> i32;
+    fn poly2(n: usize, x: i32) -> i32;
+    fn poly4(n: usize, x: i32) -> i32;
+    fn poly8(n: usize, x: i32) -> i32;
     fn plain(seed: i32, n: usize) -> i32;
     fn offset(seed: i32, n: usize) -> i32;
     fn large(seed: i32, n: usize) -> i32;
     fn sum(a: &View) -> i32;
+    fn dot(a: &View, b: &View) -> i32;
     fn difference(a: &View) -> i32;
 }
 
@@ -35,6 +43,43 @@ fn check(x: i32, y: i32, n: usize) {
             if x != y { a * W(2) + b } else { a - b * W(2) }
         );
         assert_eq!(W(same(x)), -a);
+        assert_eq!(
+            W(factored(x, y)),
+            if x < y {
+                a * W(9) + b * W(63)
+            } else {
+                a - b * W(2)
+            }
+        );
+        assert_eq!(
+            W(wide_scale(x, y)),
+            if x > y {
+                a - b * W(8)
+            } else {
+                a * W(9) + b * W(4)
+            }
+        );
+        assert_eq!(
+            W(alt_scale(x, y)),
+            if y >= x {
+                a * W(2) + b * W(3)
+            } else {
+                b - a * W(4)
+            }
+        );
+        for (scale, actual) in [
+            (1, poly1(n, x)),
+            (-2, poly2(n, x)),
+            (4, poly4(n, x)),
+            (-8, poly8(n, x)),
+        ] {
+            let q = W((n / 2) as i32);
+            let odd = W((n % 2) as i32);
+            let bias = W(if scale < 0 { -7 } else { 7 });
+            let expected =
+                W(11) + (q + odd) * (a * a * W(scale) + bias) + q * (W(3) * a * W(scale) + bias);
+            assert_eq!(W(actual), expected, "scale={scale}, x={x}, n={n}");
+        }
         assert_eq!(W(plain(x, n)), cycle);
         assert_eq!(W(offset(x, n)), cycle + W(37));
         assert_eq!(W(large(x, n)), cycle + W(i32::MAX));
@@ -42,6 +87,15 @@ fn check(x: i32, y: i32, n: usize) {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--short") {
+        let data = vec![42i32; 16392];
+        let a = View(data.as_ptr(), 16384);
+        let b = View(data[8..].as_ptr(), 16383);
+        // Valid views with a one-vector overlap distance. The second
+        // descriptor is deliberately shorter than the first by one.
+        std::hint::black_box(unsafe { dot(&a, &b) });
+        return;
+    }
     let edges = [
         i32::MIN,
         i32::MIN + 1,
@@ -87,6 +141,34 @@ fn main() {
                     23i32.wrapping_sub(expected),
                     "start={start}, n={n}"
                 );
+            }
+        }
+    }
+    // Every distance is in i32 elements. Exercise both address orders,
+    // sub-vector gaps, adjacent slices, unrelated storage and exact overlap.
+    let separate: Vec<_> = values.iter().rev().copied().collect();
+    for offset in 0..8 {
+        let start = 32 + offset;
+        for lag in [-24, -17, -16, -9, -8, -7, -1, 0, 1, 7, 8, 9, 16, 17, 24] {
+            let next = (start as i32 + lag) as usize;
+            for n in (0..=135).chain(246..=271).chain([
+                511, 512, 513, 4095, 4096, 4097, 8191, 8192, 8193, 8199, 8200, 8255, 8256, 16387,
+            ]) {
+                let a = &values[start..start + n];
+                let v = View(a.as_ptr(), n);
+                for b in [&values[next..next + n + 1], &separate[next..next + n]] {
+                    let w = View(b.as_ptr(), b.len());
+                    let expected = a
+                        .iter()
+                        .zip(b)
+                        .fold(0i32, |s, (&x, &y)| s.wrapping_add(x.wrapping_mul(y)));
+                    // The descriptors are live for the duration of the call.
+                    assert_eq!(
+                        unsafe { dot(&v, &w) },
+                        expected,
+                        "offset={offset} lag={lag} n={n}"
+                    );
+                }
             }
         }
     }

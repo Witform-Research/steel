@@ -1590,6 +1590,16 @@ fn native_leaves_keep_signed_flags_full_width_counts_and_slice_edges() {
     let exe = temp.join(&format!("arithmetic{}", std::env::consts::EXE_SUFFIX));
     let mut src = include_str!("../../../examples/small.stl").to_owned();
     src.push_str(include_str!("../../../examples/simd.stl"));
+    // Reversed parameters put the polynomial input in EDX on Windows.
+    for (scale, op) in [(1, "+"), (2, "-"), (4, "+"), (8, "-")] {
+        src.push_str(&format!(
+            "
+        fn poly{scale}(n:usize,x:i32)->i32{{
+            let a=[x,3];let mut i:usize=0;let mut s=11;
+            while i<n{{s=s{op}(a[i%2]*x*{scale}+7);i=i+1;}}s
+        }}"
+        ));
+    }
     for (name, initial) in [("plain", 0), ("offset", 37), ("large", i32::MAX)] {
         src.push_str(&format!(
             "
@@ -1602,6 +1612,9 @@ fn native_leaves_keep_signed_flags_full_width_counts_and_slice_edges() {
     src.push_str(
         "
         fn reverse(x:i32,y:i32)->i32{if y<=x{y-x*2}else{x+y*5}}
+        fn wide_scale(x:i32,y:i32)->i32{if x>y{x-y*8}else{x*9+y*4}}
+        fn factored(x:i32,y:i32)->i32{if x<y{x*9+y*63}else{x-y*2}}
+        fn alt_scale(x:i32,y:i32)->i32{if y>=x{x*2+y*3}else{y-x*4}}
         fn equal(x:i32,y:i32)->i32{if x==y{x-y}else{x+y*4}}
         fn unequal(x:i32,y:i32)->i32{if x!=y{x*2+y}else{x-y*2}}
         fn same(x:i32)->i32{if x<x{x*3+x}else{x-x*2}}
@@ -1628,5 +1641,17 @@ fn native_leaves_keep_signed_flags_full_width_counts_and_slice_edges() {
             .arg("-o")
             .arg(&exe),
     );
-    successful(&mut Command::new(exe));
+    successful(&mut Command::new(&exe));
+    let status = Command::new(&exe)
+        .arg("--short")
+        .current_dir(&temp.0)
+        .status()
+        .unwrap();
+    #[cfg(windows)]
+    assert_eq!(status.code(), Some(0xc000001du32 as i32));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(matches!(status.signal(), Some(4 | 5)));
+    }
 }

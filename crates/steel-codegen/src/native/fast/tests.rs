@@ -412,7 +412,9 @@ fn native_select_and_cycle_reuse_flags_without_a_branch() {
             while i<n{s=s+a[i%4];i=i+1;}s
         }
         fn same(x:i32)->i32{if x<x{x*3+x}else{x-x*2}}
-        fn nested(x:i32,y:i32)->i32{(if x<y{x*3+y}else{x-y*2})+x}",
+        fn nested(x:i32,y:i32)->i32{(if x<y{x*3+y}else{x-y*2})+x}
+        fn factored(x:i32,y:i32)->i32{if x<y{x*9+y*63}else{x-y*2}}
+        fn other(x:i32,y:i32)->i32{if x<y{x*9+y*62}else{x-y*2}}",
     );
     let ops = |i: usize| {
         let f = &p.functions[i];
@@ -424,6 +426,8 @@ fn native_select_and_cycle_reuse_flags_without_a_branch() {
             .collect::<Vec<_>>()
     };
     assert_eq!(ops(0), [M::Lea, M::Lea, M::Sub, M::Cmovge, M::Sub, M::Ret]);
+    assert_eq!(ops(4), ops(0));
+    assert!(ops(5).contains(&M::Imul));
     assert_eq!(
         ops(1),
         [M::Lea, M::Imul, M::Shr, M::And, M::Cmp, M::Adc, M::Ret]
@@ -470,4 +474,34 @@ fn paired_sum_batches_touch_exactly_their_eight_vectors() {
     }
     assert_eq!(ins[end - 1].mnemonic(), M::Sub);
     assert_eq!(ins[end - 1].immediate8(), 2);
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn vector_tail_loads_end_exactly_at_the_checked_limit() {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic as M, Register};
+    let p = program(include_str!("../../../../../examples/simd.stl"));
+    for f in &p.functions {
+        let code = analyze(f).unwrap().leaf(true, f.span).unwrap().unwrap();
+        let ins: Vec<_> = Decoder::new(64, &code, DecoderOptions::NONE)
+            .into_iter()
+            .take_while(|i| i.mnemonic() != M::Ret)
+            .collect();
+        // In each stream the final 32-byte operand must start at
+        // cursor + 4 * remaining - 32, even for a one-element tail.
+        let mask = ins.iter().position(|i| i.mnemonic() == M::Vpandn).unwrap();
+        let loads: Vec<_> = ins[..mask]
+            .iter()
+            .filter(|i| i.memory_index() == Register::R8)
+            .collect();
+        assert_eq!(loads.len(), f.parameters.len());
+        for load in loads {
+            assert_eq!(load.memory_index_scale(), 4);
+            assert_eq!(load.memory_displacement64() as i64, -32);
+        }
+    }
 }

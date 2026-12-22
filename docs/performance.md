@@ -17,6 +17,57 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
+## Overlapping dot products, vector tails and scalar selections
+
+Three runs used the unchanged 40-case matrix on Windows x86-64, pinned to logical CPU 2 of an Intel Core i5-12450HX. Steel used `-O3 --cpu=avx2` without a profile. Rust 1.99.0 used `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`, with the matched formulas for periodic kernels.
+
+| Report | Steel lower median | Rust lower median | Steel lower in all three rounds |
+| --- | ---: | ---: | ---: |
+| [Run 1](benchmarks/products1-windows.txt) | 35 | 5 | 32 |
+| [Run 2](benchmarks/products2-windows.txt) | 37 | 3 | 32 |
+| [Run 3](benchmarks/products3-windows.txt) | 37 | 3 | 35 |
+
+Steel had a lower median in all three runs for **34 of 40** cases. It was faster in all nine rounds for **29 of 40** cases and in 323 of 360 individual comparisons. The [previous series](#aligned-sums-periodic-sums-and-conditional-arithmetic) recorded 32, 26 and 313 respectively. These separate sessions include host and code placement variation. An [intermediate build](benchmarks/before-split-windows.txt) before splitting the quadratic evaluation scored 33/40 in one run. The three final runs are reported together.
+
+Each percentage below is the median of three values of `100 * (1 - Steel time / Rust time)`. Negative values favor Rust. The table includes both aligned dot products and every case where Steel lost a median.
+
+| Case | Run 1 | Run 2 | Run 3 | Steel rounds won |
+| --- | ---: | ---: | ---: | ---: |
+| dot 4096 aligned | 0.4% | 2.1% | 5.0% | 7/9 |
+| dot 65536 aligned | 22.2% | 20.2% | 23.8% | 9/9 |
+| positive 4096 aligned | −4.2% | 6.1% | 2.2% | 7/9 |
+| mixed 64 | 5.8% | −15.0% | 4.3% | 5/9 |
+| feedback 65536 | −3.6% | 3.6% | 1.2% | 7/9 |
+| add | −1.4% | −1.7% | −13.4% | 2/9 |
+| smaller | −6.3% | −16.1% | −12.0% | 1/9 |
+| score | −9.7% | 1.5% | −17.9% | 4/9 |
+
+In the [SIMD harness](../scripts/bench-simd.mjs) the aligned inputs are views of the same array, eight elements apart. This matters because the [AVX2 loop](ir-spec.md#avx2-reductions-and-register-use) can reuse overlapping loads once at least 8192 elements remain after alignment. The 4096-element case uses the ordinary two-stream loop, which schedules pairs of independent products. The smaller gain there was sensitive to the run.
+
+The scalar selector now factors more expressions into two address calculations. For `score`, the adjusted arm is `x + 2*(x+y)`. On this host the exported Steel function used six instructions in 14 bytes, versus eight in 20 bytes for Rust. The shorter sequence still lost two of three medians. The Windows object code for the bodies of `add` and `smaller` was byte-identical between Steel and Rust, including the returns. Differences on such small functions can reflect costs outside their bodies.
+
+### Paired measurements of the slice and scalar changes
+
+The [supplementary benchmark](../scripts/bench-leaves.mjs) runs the earlier compiler (`f881ac5`), the candidate and Rust through one indirect call site per workload. The [forward](benchmarks/paired-products1-windows.txt) run puts the earlier compiler first. The [reverse](benchmarks/paired-products2-windows.txt) run swaps the two Steel objects. This candidate predates the separate quadratic change, which the paired workloads do not exercise. Each cell contains forward / reverse nanoseconds per call. Lag is measured in i32 elements.
+
+| Case | Earlier Steel | Candidate Steel | Rust |
+| --- | ---: | ---: | ---: |
+| dot 4096, lag 8 | 136.914 / 137.061 | 139.062 / 133.521 | 140.894 / 137.219 |
+| dot 65536, lag 8 | 2703.906 / 2663.086 | 2164.453 / 2143.359 | 3015.430 / 3076.758 |
+| dot 65536, disjoint | 3005.859 / 3028.320 | 3268.359 / 2968.750 | 2957.031 / 2959.766 |
+| positive 127 | 5.918 / 5.545 | 5.219 / 5.221 | 8.075 / 8.529 |
+| score ramp | 1.151 / 1.142 | 1.145 / 1.140 | 1.068 / 1.086 |
+
+The long overlapping product took 19.5–20.0% less time than earlier Steel. With disjoint inputs the candidate regressed in the forward run, and Rust led in both orders. The paired `score` ramp showed little change between Steel versions. These results do not establish a general advantage on independent arrays or on other CPUs.
+
+To reproduce the main series, run `node scripts/bench-report.mjs --avx2` three times after the release build and save each full output. The following command summarizes the checked-in reports.
+
+```sh
+node scripts/bench-consistency.mjs docs/benchmarks/products1-windows.txt docs/benchmarks/products2-windows.txt docs/benchmarks/products3-windows.txt
+```
+
+For the paired comparison pass both compiler paths to `node scripts/bench-leaves.mjs`, then reverse their order. The [native ABI test](../crates/steel-cli/tests/fixtures/leaf_abi.rs) compares the results against wrapping arithmetic for both address orders, different lengths, equal and disjoint inputs, short tails and full-width counts. A separate process checks that an undersized input still traps.
+
 ## Aligned sums, periodic sums and conditional arithmetic
 
 The following measurements use the original 40-case matrix on Windows x86-64, logical CPU 2 of an Intel Core i5-12450HX. Both compilers target AVX2. Steel uses `-O3 --cpu=avx2`. rustc 1.99.0 uses `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`. The periodic controls use the matching Rust formulas. No profile was supplied. The existing matrix, inputs and scoring scripts are unchanged.

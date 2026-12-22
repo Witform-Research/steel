@@ -27,6 +27,15 @@ const rust = abi + `
     // Every descriptor is constructed from a live immutable slice below.
     unsafe {std::slice::from_raw_parts(v.0,v.1)}.iter().copied().sum()
 }
+#[unsafe(no_mangle)] pub extern "C" fn rust_dot(a:&View,b:&View)->i32 {
+    // All views come from live slices below, including overlapping inputs.
+    let a=unsafe{std::slice::from_raw_parts(a.0,a.1)};
+    let b=&unsafe{std::slice::from_raw_parts(b.0,b.1)}[..a.len()];
+    a.iter().zip(b).map(|(&x,&y)|x*y).sum()
+}
+#[unsafe(no_mangle)] pub extern "C" fn rust_positive(a:&View)->i32 {
+    unsafe{std::slice::from_raw_parts(a.0,a.1)}.iter().map(|&x|x.max(0)).sum()
+}
 #[unsafe(no_mangle)] pub extern "C" fn rust_score(x:i32,y:i32)->i32 {
     if x<y {x*3+y} else {x-y*2}
 }
@@ -38,11 +47,15 @@ const driver = abi + `
 use std::{hint::black_box,time::Instant};
 unsafe extern "C" {
     ${all.map(p => `fn ${p}_sum(v:&View)->i32;
+    fn ${p}_dot(a:&View,b:&View)->i32;
+    fn ${p}_positive(a:&View)->i32;
     fn ${p}_score(x:i32,y:i32)->i32;
     fn ${p}_cycle4(x:i32,n:usize)->i32;`).join('\n')}
 }
 const N:usize=${all.length};
 const SUM:[unsafe extern "C" fn(&View)->i32;N]=[${all.map(p => p+'_sum')}];
+const DOT:[unsafe extern "C" fn(&View,&View)->i32;N]=[${all.map(p => p+'_dot')}];
+const POS:[unsafe extern "C" fn(&View)->i32;N]=[${all.map(p => p+'_positive')}];
 const SCORE:[unsafe extern "C" fn(i32,i32)->i32;N]=[${all.map(p => p+'_score')}];
 const CYCLE:[unsafe extern "C" fn(i32,usize)->i32;N]=[${all.map(p => p+'_cycle4')}];
 
@@ -81,6 +94,25 @@ fn main() {
         let expected=s.iter().copied().fold(0i32,i32::wrapping_add);
         for f in SUM {assert_eq!(unsafe{f(&v)},expected);}
         bench(&format!("sum {n} +{}B",offset*4),SUM,(33554432/n) as i32,|f,_|unsafe{f(black_box(&v))});
+    }
+    for (n,lag) in [(127,1i32),(4096,0),(4096,1),(4096,8),(4096,-8),(4096,16),
+                    (4096,24),(4096,8192),(65536,8),(65536,131072)] {
+        let i=start+16;
+        let j=(i as i32+lag) as usize;
+        let a=&data[i..i+n];
+        let b=&data[j..j+n+1];
+        let expected=a.iter().zip(b).fold(0i32,|s,(&x,&y)|s.wrapping_add(x.wrapping_mul(y)));
+        let (a,b)=(View(a.as_ptr(),n),View(b.as_ptr(),n+1));
+        for f in DOT {assert_eq!(unsafe{f(&a,&b)},expected);}
+        bench(&format!("dot {n} lag {lag}"),DOT,(16777216/n) as i32,
+            |f,_|unsafe{f(black_box(&a),black_box(&b))});
+    }
+    for n in [127,4096,65536] {
+        let s=&data[start..start+n];
+        let a=View(s.as_ptr(),n);
+        let expected=s.iter().fold(0i32,|acc,&x|acc.wrapping_add(x.max(0)));
+        for f in POS {assert_eq!(unsafe{f(&a)},expected);}
+        bench(&format!("positive {n}"),POS,(16777216/n) as i32,|f,_|unsafe{f(black_box(&a))});
     }
     let mut state=92827451u64;
     for _ in 0..65536 {

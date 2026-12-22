@@ -116,13 +116,22 @@ fn difference_select(a: &mut CodeAssembler, p: &Plan, root: Id) -> Encoded<bool>
             continue;
         };
         let sy = sy.wrapping_add(k - 1);
-        if !matches!(sx, 1 | 2 | 3 | 5 | 9) || !matches!(sy, 1 | 2 | 4 | 8) {
+        // x + s*(x + t*y) also covers coefficients s*t > 8.
+        // Build the sum of distinct arguments first when possible.
+        let scale_x = sx.wrapping_sub(1);
+        let inner = [1, 2, 4, 8]
+            .into_iter()
+            .find(|&t| matches!(scale_x, 1 | 2 | 4 | 8) && scale_x * t == sy);
+        if inner.is_none() && (!matches!(sx, 1 | 2 | 3 | 5 | 9) || !matches!(sy, 1 | 2 | 4 | 8)) {
             continue;
         }
         let Some(cmov) = conditional_move(op, when_true) else {
             return Ok(false);
         };
-        if sx == 1 {
+        if let Some(t) = inner {
+            a.lea(eax, ptr(wide_x + wide_y * t))?;
+            a.lea(eax, ptr(wide_x + rax * scale_x))?;
+        } else if sx == 1 {
             a.lea(eax, ptr(wide_x + wide_y * sy))?;
         } else {
             a.lea(eax, ptr(wide_x + wide_x * (sx - 1)))?;

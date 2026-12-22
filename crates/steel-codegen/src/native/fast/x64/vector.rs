@@ -62,8 +62,8 @@ fn classify(p: &Plan, id: Id) -> Option<(usize, Term)> {
 #[derive(Clone, Copy)]
 enum Address {
     Indexed,
+    End,
     Fixed(i32),
-    Batch(i32),
 }
 
 impl Term {
@@ -75,8 +75,9 @@ impl Term {
         sum: AsmRegisterYmm,
     ) -> Encoded<()> {
         let address = |base: AsmRegister64| match disp {
-            Address::Fixed(d) | Address::Batch(d) => ymmword_ptr(base + d),
+            Address::Fixed(d) => ymmword_ptr(base + d),
             Address::Indexed => ymmword_ptr(base + r9 * 4),
+            Address::End => ymmword_ptr(base + r8 * 4 - 32),
         };
         let src = address(base);
         match self {
@@ -86,13 +87,7 @@ impl Term {
                 if other == base {
                     a.vpmulld(ymm4, ymm4, ymm4)?;
                 } else {
-                    // Only the large loop uses constant displacements with
-                    // a delta cursor. Short and profiled paths keep two bases.
-                    let rhs = match disp {
-                        Address::Batch(d) => ymmword_ptr(other + base + d),
-                        _ => address(other),
-                    };
-                    a.vpmulld(ymm4, ymm4, rhs)?;
+                    a.vpmulld(ymm4, ymm4, address(other))?;
                 }
             }
             Self::Positive => a.vpmaxsd(ymm4, ymm5, src)?,
@@ -100,6 +95,45 @@ impl Term {
         }
         a.vpaddd(sum, sum, ymm4)
     }
+}
+
+// For two checked read-only streams separated by one or two whole
+// vectors, the upper input at i becomes the lower input at i+lag.
+// Alternate two sets of registers. The prior value is dead after the
+// multiply, so it doubles as the product destination. No lookahead.
+fn window_batch(a: &mut CodeAssembler, base: AsmRegister64, lag: usize) -> Encoded<()> {
+    let mut repeat = a.create_label();
+    let regs = [ymm4, ymm5, ymm2, ymm3];
+    let sums = [ymm0, ymm1, ymm2, ymm3];
+    // For a two-vector lag YMM2 and YMM3 hold inputs across batches.
+    let accumulators = if lag == 2 { 2 } else { 4 };
+    for (i, &reg) in regs.iter().take(lag).enumerate() {
+        a.vmovdqu(reg, ymmword_ptr(base + 32 * i as i32))?;
+    }
+    // Advance to the start of the upper input, then traverse its full
+    // batches. Each load is within that input's own proven range.
+    a.add(base, 128 + 32 * lag as i32)?;
+    a.set_label(&mut repeat)?;
+    for i in 0..8 {
+        let (prev, next) = if lag == 0 {
+            (ymm4, ymm4)
+        } else {
+            (regs[i % (2 * lag)], regs[(i + lag) % (2 * lag)])
+        };
+        let sum = sums[i % accumulators];
+        a.vmovdqu(next, ymmword_ptr(base + 32 * i as i32 - 128))?;
+        a.vpmulld(prev, prev, next)?;
+        a.vpaddd(sum, sum, prev)?;
+    }
+    a.add(base, 256)?;
+    a.dec(r10)?;
+    a.jne(repeat)?;
+    a.add(base, -128)?;
+    if lag == 2 {
+        a.vpxor(ymm2, ymm2, ymm2)?;
+        a.vpxor(ymm3, ymm3, ymm3)?;
+    }
+    Ok(())
 }
 
 pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> Encoded<bool> {
@@ -170,9 +204,11 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     let mut setup = a.create_label();
     let mut lane_numbers = a.create_label();
     let mut batch = a.create_label();
+    let mut window = a.create_label();
+    let mut restore = a.create_label();
     let mut group = a.create_label();
     let mut reduce = a.create_label();
-    // The tail is shorter than one vector.
+    let mut partial = a.create_label();
     let mut finish = a.create_label();
 
     a.xor(r9d, r9d)?;
@@ -203,7 +239,6 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
         if n >= 16 {
             a.vpaddd(ymm0, ymm0, ymm1)?;
         }
-        a.mov(r9d, n)?;
         a.jmp(reduce)?;
         a.set_label(&mut general)?;
     }
@@ -241,24 +276,63 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     a.mov(r10, r8)?;
     a.shr(r10, 6)?;
     a.and(r8d, 63)?;
-    if matches!(term, Term::Read) {
-        a.sub(base, -128)?;
-    }
     for sum in [ymm1, ymm2, ymm3] {
         a.vpxor(sum, sum, sum)?;
     }
-    let emit_batch = |a: &mut CodeAssembler| -> Encoded<()> {
-        for (j, sum) in [ymm0, ymm1, ymm2, ymm3]
+    let second = match term {
+        Term::Product(other) if other != base => Some(other),
+        _ => None,
+    };
+    if let Some(other) = second {
+        a.sub(other, base)?;
+        // For small working sets avoid dispatching on overlap.
+        let mut general = a.create_label();
+        a.cmp(r10, 128)?;
+        a.jb(general)?;
+        a.test(other, 31)?;
+        a.jne(general)?;
+        a.lea(r11, ptr(other + 64))?;
+        a.cmp(r11, 128)?;
+        a.jbe(window)?;
+        a.set_label(&mut general)?;
+    }
+    a.sub(base, -128)?;
+    if let Some(other) = second {
+        // Keep two independent products in flight. Each pair uses the
+        // same full-batch proof and never crosses the 64-element boundary.
+        a.set_label(&mut batch)?;
+        for (j, [lo, hi]) in [[ymm0, ymm1], [ymm2, ymm3]]
             .into_iter()
             .cycle()
-            .take(8)
+            .take(4)
             .enumerate()
         {
-            term.accumulate(a, base, Address::Batch(32 * j as i32 - 128), sum)?;
+            let d = 64 * j as i32 - 128;
+            a.vmovdqu(ymm4, ymmword_ptr(base + d))?;
+            a.vmovdqu(ymm5, ymmword_ptr(base + d + 32))?;
+            a.vpmulld(ymm4, ymm4, ymmword_ptr(base + other + d))?;
+            a.vpmulld(ymm5, ymm5, ymmword_ptr(base + other + d + 32))?;
+            a.vpaddd(lo, lo, ymm4)?;
+            a.vpaddd(hi, hi, ymm5)?;
         }
-        Ok(())
-    };
-    if matches!(term, Term::Read) {
+        a.add(base, 256)?;
+        a.dec(r10)?;
+        a.jne(batch)?;
+        a.add(base, -128)?;
+        a.set_label(&mut restore)?;
+        a.add(other, base)?;
+    } else {
+        let emit_batch = |a: &mut CodeAssembler| -> Encoded<()> {
+            for (j, sum) in [ymm0, ymm1, ymm2, ymm3]
+                .into_iter()
+                .cycle()
+                .take(8)
+                .enumerate()
+            {
+                term.accumulate(a, base, Address::Fixed(32 * j as i32 - 128), sum)?;
+            }
+            Ok(())
+        };
         // Process two full batches per backedge. Enter the second half
         // directly for an odd count. After SUB 2, JA rejects both zero
         // (last complete pair) and borrow (last single batch).
@@ -275,25 +349,6 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
         a.ja(batch)?;
         // Return the midpoint cursor to the first unconsumed element.
         a.add(base, -128)?;
-    } else {
-        // Keep the distance between the two cursors constant during full
-        // batches. x86 effective addresses add it back before every load.
-        let second = match term {
-            Term::Product(other) if other != base => Some(other),
-            _ => None,
-        };
-        if let Some(other) = second {
-            a.sub(other, base)?;
-        }
-        a.set_label(&mut batch)?;
-        a.sub(base, -128)?;
-        emit_batch(a)?;
-        a.sub(base, -128)?;
-        a.dec(r10)?;
-        a.jne(batch)?;
-        if let Some(other) = second {
-            a.add(other, base)?;
-        }
     }
     a.vpaddd(ymm0, ymm0, ymm1)?;
     a.vpaddd(ymm2, ymm2, ymm3)?;
@@ -301,13 +356,27 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     a.set_label(&mut vectors)?;
     a.mov(r10, r8)?;
     a.and(r10, -8)?;
-    a.je(reduce)?;
+    a.je(partial)?;
     a.set_label(&mut group)?;
     term.accumulate(a, base, Address::Indexed, ymm0)?;
     a.add(r9, 8)?;
     a.cmp(r9, r10)?;
     a.jb(group)?;
 
+    // At least one whole vector was in range on entry. Reload the
+    // final in-bounds vector and keep just the lanes not counted yet.
+    // r10 = floor(r8 / 8) * 8, even when we skipped the group loop.
+    a.set_label(&mut partial)?;
+    a.sub(r10d, r8d)?;
+    a.je(reduce)?;
+    a.add(r10d, 8)?;
+    a.vpxor(ymm1, ymm1, ymm1)?;
+    term.accumulate(a, base, Address::End, ymm1)?;
+    a.vmovd(xmm2, r10d)?;
+    a.vpbroadcastd(ymm2, xmm2)?;
+    a.vpcmpgtd(ymm2, ymm2, ymmword_ptr(lane_numbers))?;
+    a.vpandn(ymm1, ymm2, ymm1)?;
+    a.vpaddd(ymm0, ymm0, ymm1)?;
     a.set_label(&mut reduce)?;
     a.vextracti128(xmm1, ymm0, 1)?;
     a.vpaddd(xmm0, xmm0, xmm1)?;
@@ -317,9 +386,10 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     }
     a.vmovd(eax, xmm0)?;
     a.vzeroupper()?;
+    a.jmp(finish)?;
 
     a.set_label(&mut scalar)?;
-    a.sub(r8, r9)?;
+    a.test(r8, r8)?;
     a.je(finish)?;
     if matches!(term, Term::Positive | Term::Negative) {
         a.xor(r10d, r10d)?;
@@ -366,6 +436,35 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     if guard {
         a.set_label(&mut trap)?;
         a.ud2()?;
+    }
+    if let Term::Product(other) = term
+        && other != base
+    {
+        // Normalize to the lower pointer and a nonnegative separation.
+        // A dot product is commutative even if the lengths differ: both
+        // descriptors were checked against the original limit first.
+        let mut ordered = a.create_label();
+        let mut equal = a.create_label();
+        let mut two = a.create_label();
+        a.set_label(&mut window)?;
+        a.test(other, other)?;
+        a.je(equal)?;
+        a.jns(ordered)?;
+        a.add(base, other)?;
+        a.neg(other)?;
+        a.set_label(&mut ordered)?;
+        // The tail starts at the upper cursor with a negative delta.
+        a.neg(other)?;
+        a.cmp(other, -64)?;
+        a.je(two)?;
+        window_batch(a, base, 1)?;
+        a.jmp(restore)?;
+        a.set_label(&mut two)?;
+        window_batch(a, base, 2)?;
+        a.jmp(restore)?;
+        a.set_label(&mut equal)?;
+        window_batch(a, base, 0)?;
+        a.jmp(restore)?;
     }
     a.set_label(&mut lane_numbers)?;
     a.dd(&[0, 1, 2, 3, 4, 5, 6, 7])?;
