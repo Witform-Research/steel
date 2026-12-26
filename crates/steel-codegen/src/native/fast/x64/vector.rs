@@ -284,71 +284,66 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
         _ => None,
     };
     if let Some(other) = second {
-        a.sub(other, base)?;
         // For small working sets avoid dispatching on overlap.
         let mut general = a.create_label();
         a.cmp(r10, 128)?;
         a.jb(general)?;
-        a.test(other, 31)?;
+        a.mov(r11, other)?;
+        a.sub(r11, base)?;
+        a.test(r11, 31)?;
         a.jne(general)?;
-        a.lea(r11, ptr(other + 64))?;
+        a.add(r11, 64)?;
         a.cmp(r11, 128)?;
         a.jbe(window)?;
         a.set_label(&mut general)?;
     }
     a.sub(base, -128)?;
     if let Some(other) = second {
-        // Keep two independent products in flight. Each pair uses the
-        // same full-batch proof and never crosses the 64-element boundary.
-        a.set_label(&mut batch)?;
-        for (j, [lo, hi]) in [[ymm0, ymm1], [ymm2, ymm3]]
-            .into_iter()
-            .cycle()
-            .take(4)
-            .enumerate()
-        {
-            let d = 64 * j as i32 - 128;
-            a.vmovdqu(ymm4, ymmword_ptr(base + d))?;
-            a.vmovdqu(ymm5, ymmword_ptr(base + d + 32))?;
-            a.vpmulld(ymm4, ymm4, ymmword_ptr(base + other + d))?;
-            a.vpmulld(ymm5, ymm5, ymmword_ptr(base + other + d + 32))?;
-            a.vpaddd(lo, lo, ymm4)?;
-            a.vpaddd(hi, hi, ymm5)?;
-        }
-        a.add(base, 256)?;
-        a.dec(r10)?;
-        a.jne(batch)?;
-        a.add(base, -128)?;
-        a.set_label(&mut restore)?;
-        a.add(other, base)?;
-    } else {
-        let emit_batch = |a: &mut CodeAssembler| -> Encoded<()> {
-            for (j, sum) in [ymm0, ymm1, ymm2, ymm3]
-                .into_iter()
-                .cycle()
-                .take(8)
-                .enumerate()
-            {
+        a.sub(other, -128)?;
+    }
+    let emit_batch = |a: &mut CodeAssembler| -> Encoded<()> {
+        // Keep both cursors absolute. Each pair of independent products
+        // uses simple base + displacement addressing on both streams.
+        let sums = [ymm0, ymm1, ymm2, ymm3];
+        if let Some(other) = second {
+            for j in 0..4 {
+                let d = 64 * j - 128;
+                a.vmovdqu(ymm4, ymmword_ptr(base + d))?;
+                a.vmovdqu(ymm5, ymmword_ptr(base + d + 32))?;
+                a.vpmulld(ymm4, ymm4, ymmword_ptr(other + d))?;
+                a.vpmulld(ymm5, ymm5, ymmword_ptr(other + d + 32))?;
+                let [lo, hi] = if j % 2 == 0 {
+                    [ymm0, ymm1]
+                } else {
+                    [ymm2, ymm3]
+                };
+                a.vpaddd(lo, lo, ymm4)?;
+                a.vpaddd(hi, hi, ymm5)?;
+            }
+            a.add(other, 256)?;
+        } else {
+            for (j, sum) in sums.into_iter().cycle().take(8).enumerate() {
                 term.accumulate(a, base, Address::Fixed(32 * j as i32 - 128), sum)?;
             }
-            Ok(())
-        };
-        // Process two full batches per backedge. Enter the second half
-        // directly for an odd count. After SUB 2, JA rejects both zero
-        // (last complete pair) and borrow (last single batch).
-        let mut half = a.create_label();
-        a.test(r10b, 1)?;
-        a.jne(half)?;
-        a.set_label(&mut batch)?;
-        emit_batch(a)?;
-        a.add(base, 256)?;
-        a.set_label(&mut half)?;
-        emit_batch(a)?;
-        a.add(base, 256)?;
-        a.sub(r10, 2)?;
-        a.ja(batch)?;
-        // Return the midpoint cursor to the first unconsumed element.
-        a.add(base, -128)?;
+        }
+        a.add(base, 256)
+    };
+    // Enter the second half directly for an odd count. After SUB 2,
+    // JA rejects both zero (last pair) and borrow (last single batch).
+    let mut half = a.create_label();
+    a.test(r10b, 1)?;
+    a.jne(half)?;
+    a.set_label(&mut batch)?;
+    emit_batch(a)?;
+    a.set_label(&mut half)?;
+    emit_batch(a)?;
+    a.sub(r10, 2)?;
+    a.ja(batch)?;
+    // Restore absolute pointers at the first unconsumed element.
+    a.add(base, -128)?;
+    if let Some(other) = second {
+        a.add(other, -128)?;
+        a.set_label(&mut restore)?;
     }
     a.vpaddd(ymm0, ymm0, ymm1)?;
     a.vpaddd(ymm2, ymm2, ymm3)?;
@@ -447,7 +442,7 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
         let mut equal = a.create_label();
         let mut two = a.create_label();
         a.set_label(&mut window)?;
-        a.test(other, other)?;
+        a.sub(other, base)?;
         a.je(equal)?;
         a.jns(ordered)?;
         a.add(base, other)?;
@@ -458,12 +453,15 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
         a.cmp(other, -64)?;
         a.je(two)?;
         window_batch(a, base, 1)?;
+        a.add(other, base)?;
         a.jmp(restore)?;
         a.set_label(&mut two)?;
         window_batch(a, base, 2)?;
+        a.add(other, base)?;
         a.jmp(restore)?;
         a.set_label(&mut equal)?;
         window_batch(a, base, 0)?;
+        a.add(other, base)?;
         a.jmp(restore)?;
     }
     a.set_label(&mut lane_numbers)?;

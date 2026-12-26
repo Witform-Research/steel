@@ -17,6 +17,76 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
+## Composed arithmetic and separate dot-product inputs
+
+The [native selector](ir-spec.md#arithmetic-in-a-scalar-selection) now keeps computed minima and maxima in registers, including sums formed by inlined calls. On Windows x86-64, `smaller(add(x,y),z)` went from eight instructions to four, with no frame setup. `smaller(score(x,y),z)` computes one score and applies one cap. The subtract that sets the signed flags may overwrite an argument only after its last use. For the same two operands, summing their minimum and maximum emits a single `lea` and `ret`.
+
+The measurements below used logical CPU 2 of an Intel Core i5-12450HX on Windows x86-64. Steel used `-O3 --cpu=avx2` without a profile. Rust 1.99.0 used `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`. The [40-case matrix](../scripts/bench-report.mjs), including the Rust controls and scoring, is unchanged. Each percentage is the median of three values of `100 * (1 - Steel time / Rust time)`. Negative values favor Rust.
+
+### Two batches per loop iteration
+
+The ordinary dot product uses two absolute cursors with base-plus-displacement operands. This version processes two batches of 64 elements per iteration with an odd entry at the second half. The overlap path retains its separate window and the same bounds checks.
+
+| Report | Steel lower median | Rust lower median | Steel lower every round |
+| --- | ---: | ---: | ---: |
+| [Run 1](benchmarks/composed1-windows.txt) | 36 | 4 | 30 |
+| [Run 2](benchmarks/composed2-windows.txt) | 35 | 5 | 29 |
+| [Run 3](benchmarks/composed3-windows.txt) | 35 | 5 | 32 |
+
+Steel led all three medians for **32/40** cases, all nine rounds for **23/40** and 314 of 360 round comparisons. The [preceding series](#overlapping-dot-products-vector-tails-and-scalar-selections) recorded 34, 29 and 323 respectively. Consistency fell across these sessions. Substantial changes in timing also occurred for unchanged code, including `add` and `score`. Their stand-alone bodies still contain two and six instructions including the return. Differences for these indirect calls cannot be attributed to a shorter instruction sequence.
+
+| Case | Run 1 | Run 2 | Run 3 | Steel rounds won |
+| --- | ---: | ---: | ---: | ---: |
+| score | 1.3% | 1.5% | −0.7% | 5/9 |
+| add | 1.5% | −0.1% | −2.0% | 5/9 |
+| smaller | −8.9% | −1.9% | −14.3% | 1/9 |
+| dot 4096 | 13.2% | 14.4% | 15.1% | 9/9 |
+| dot 65536 | 21.7% | 21.5% | 19.6% | 9/9 |
+| dot 4096 aligned | 3.3% | 2.9% | −0.5% | 4/9 |
+| dot 65536 aligned | 33.5% | 22.6% | 22.1% | 9/9 |
+| positive 4096 aligned | −0.7% | −1.2% | 3.1% | 5/9 |
+| sum 65536 aligned | −10.7% | −0.9% | 3.6% | 5/9 |
+| mixed 4096 | −9.2% | 1.4% | −0.2% | 5/9 |
+| mixed 65536 | 4.8% | −0.5% | 1.6% | 7/9 |
+
+### Separate allocations and composed calls
+
+The [additional benchmark](../scripts/bench-leaves.mjs) now includes two live allocations for `dot`, plus direct and composed calls to the small functions. It checks results before timing, rotates the implementations and compares checksums. Each cell shows nanoseconds per call, [forward](benchmarks/composed-pair1-windows.txt) / [reverse](benchmarks/composed-pair2-windows.txt). Reversing the order swaps the two Steel objects. Compare values within the same order because absolute times changed substantially. The first row uses disjoint regions of a single allocation. The split rows use separate allocations aligned to 64 bytes, with the indicated offset on the second input.
+
+| Workload | Steel af7a733 | Two batches | Rust |
+| --- | ---: | ---: | ---: |
+| dot 65536 lag 131072 | 5482.812 / 4123.047 | 5359.375 / 4042.773 | 5828.320 / 4508.594 |
+| dot split 4096 +0B | 330.493 / 172.314 | 348.499 / 173.438 | 314.124 / 179.736 |
+| dot split 4096 +4B | 368.811 / 210.291 | 379.517 / 210.767 | 368.579 / 200.305 |
+| dot split 16384 +0B | 1474.072 / 927.148 | 1445.898 / 959.375 | 1588.281 / 949.512 |
+| dot split 16384 +4B | 1668.164 / 1217.041 | 1692.236 / 1122.217 | 1900.098 / 1288.281 |
+| dot split 65536 +0B | 5485.742 / 4015.625 | 5913.867 / 3732.227 | 5924.023 / 3842.383 |
+| dot split 65536 +4B | 5227.539 / 4600.000 | 4864.453 / 4514.062 | 5887.500 / 4987.109 |
+| dot split 262144 +0B | 45230.469 / 31659.375 | 44357.031 / 31777.344 | 48471.875 / 34074.219 |
+| dot split 262144 +4B | 25501.562 / 31057.031 | 27331.250 / 29405.469 | 32660.156 / 33356.250 |
+| add ramp | 1.199 / 1.125 | 1.232 / 1.107 | 1.189 / 1.245 |
+| smaller ramp | 1.232 / 1.305 | 1.274 / 1.251 | 1.289 / 1.296 |
+| smaller varying | 1.229 / 1.200 | 1.141 / 1.214 | 1.136 / 1.200 |
+| score ramp | 1.210 / 1.229 | 1.170 / 1.171 | 1.430 / 1.413 |
+| smaller(add(x,y),z) | 1.264 / 1.102 | 1.223 / 1.149 | 1.062 / 1.140 |
+| smaller(score(x,y),z) | 1.817 / 1.399 | 1.777 / 1.177 | 1.117 / 1.114 |
+| add(min,max) | 1.409 / 1.300 | 1.159 / 1.192 | 1.199 / 1.196 |
+| score varying | 1.242 / 1.159 | 1.196 / 1.208 | 1.519 / 1.432 |
+
+For independent allocations, Steel led Rust in 12/16 comparisons and the earlier Steel version in 7/16. At 65536 elements it beat Rust in both orders for both offsets, with only a 0.17% margin in one case. At 4096 elements it beat Rust once in four comparisons and lost all four to earlier Steel. The direct `score` results also differ from the main driver. The two suites have different call sites, argument generation and code placement. These supplemental timings do not contribute to the 40-case count.
+
+### Checking the short loop and comparison order
+
+A second build restored the compact single-batch loop for products below 128 full batches and put the comparison before the register copy for a plain min/max. In the [forward](benchmarks/compare-compact1-windows.txt) and [reverse](benchmarks/compare-compact2-windows.txt) trials, `composed` is the retained build and `compact-test` is the alternative. Across nine dot products of length 4096, the compact loop won seven of eighteen comparisons. It lost both orders for the aligned eight-element separation. Moving the comparison first also cost 8.9% and 4.8% on varying inputs to `smaller`. The retained build avoids a separate short loop. No trial results are included in the main matrix above.
+
+To reproduce, build the release CLI, run `node scripts/bench-report.mjs --avx2` three times and save the full output of each run. The following command recomputes consistency from the checked-in raw measurements.
+
+```sh
+node scripts/bench-consistency.mjs docs/benchmarks/composed1-windows.txt docs/benchmarks/composed2-windows.txt docs/benchmarks/composed3-windows.txt
+```
+
+Run `node scripts/bench-leaves.mjs` with the previous and current CLI paths in each order for the supplemental comparison. The [native ABI fixture](../crates/steel-cli/tests/fixtures/leaf_abi.rs) tests overflow, argument reuse, reversed comparisons, independent allocations, overlapping slices in both directions, vector tails and rejection of a short second slice. The [instruction tests](../crates/steel-codegen/src/native/fast/tests.rs) check that each batch accesses eight consecutive vectors on each cursor and advances both by 256 bytes.
+
 ## Overlapping dot products, vector tails and scalar selections
 
 Three runs used the unchanged 40-case matrix on Windows x86-64, pinned to logical CPU 2 of an Intel Core i5-12450HX. Steel used `-O3 --cpu=avx2` without a profile. Rust 1.99.0 used `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`, with the matched formulas for periodic kernels.

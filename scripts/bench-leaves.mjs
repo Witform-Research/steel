@@ -21,6 +21,15 @@ fn cycle4(seed:i32, n:usize)->i32 {
     total
 }
 `;
+const composed = p => `
+fn ${p}_capped(x:i32,y:i32,z:i32)->i32 { ${p}_smaller(${p}_add(x,y),z) }
+fn ${p}_bounded(x:i32,y:i32,z:i32)->i32 { ${p}_smaller(${p}_score(x,y),z) }
+fn ${p}_pair(x:i32,y:i32)->i32 {
+    let lo=${p}_smaller(x,y);
+    let hi=if x>y {x} else {y};
+    ${p}_add(lo,hi)
+}
+`;
 const abi = `#[repr(C)] pub struct View(*const i32, usize);`;
 const rust = abi + `
 #[unsafe(no_mangle)] pub extern "C" fn rust_sum(v:&View)->i32 {
@@ -36,9 +45,14 @@ const rust = abi + `
 #[unsafe(no_mangle)] pub extern "C" fn rust_positive(a:&View)->i32 {
     unsafe{std::slice::from_raw_parts(a.0,a.1)}.iter().map(|&x|x.max(0)).sum()
 }
+#[unsafe(no_mangle)] pub extern "C" fn rust_add(x:i32,y:i32)->i32 {x+y}
+#[unsafe(no_mangle)] pub extern "C" fn rust_smaller(x:i32,y:i32)->i32 {x.min(y)}
 #[unsafe(no_mangle)] pub extern "C" fn rust_score(x:i32,y:i32)->i32 {
     if x<y {x*3+y} else {x-y*2}
 }
+#[unsafe(no_mangle)] pub extern "C" fn rust_capped(x:i32,y:i32,z:i32)->i32 {rust_smaller(rust_add(x,y),z)}
+#[unsafe(no_mangle)] pub extern "C" fn rust_bounded(x:i32,y:i32,z:i32)->i32 {rust_smaller(rust_score(x,y),z)}
+#[unsafe(no_mangle)] pub extern "C" fn rust_pair(x:i32,y:i32)->i32 {rust_add(rust_smaller(x,y),x.max(y))}
 #[unsafe(no_mangle)] pub extern "C" fn rust_cycle4(seed:i32,n:usize)->i32 {
     seed*(n as i32)+2*((n/4) as i32)+i32::from(n%4==2)
 }`;
@@ -49,14 +63,24 @@ unsafe extern "C" {
     ${all.map(p => `fn ${p}_sum(v:&View)->i32;
     fn ${p}_dot(a:&View,b:&View)->i32;
     fn ${p}_positive(a:&View)->i32;
+    fn ${p}_add(x:i32,y:i32)->i32;
+    fn ${p}_smaller(x:i32,y:i32)->i32;
     fn ${p}_score(x:i32,y:i32)->i32;
+    fn ${p}_capped(x:i32,y:i32,z:i32)->i32;
+    fn ${p}_bounded(x:i32,y:i32,z:i32)->i32;
+    fn ${p}_pair(x:i32,y:i32)->i32;
     fn ${p}_cycle4(x:i32,n:usize)->i32;`).join('\n')}
 }
 const N:usize=${all.length};
 const SUM:[unsafe extern "C" fn(&View)->i32;N]=[${all.map(p => p+'_sum')}];
 const DOT:[unsafe extern "C" fn(&View,&View)->i32;N]=[${all.map(p => p+'_dot')}];
 const POS:[unsafe extern "C" fn(&View)->i32;N]=[${all.map(p => p+'_positive')}];
+const ADD:[unsafe extern "C" fn(i32,i32)->i32;N]=[${all.map(p => p+'_add')}];
+const SMALLER:[unsafe extern "C" fn(i32,i32)->i32;N]=[${all.map(p => p+'_smaller')}];
 const SCORE:[unsafe extern "C" fn(i32,i32)->i32;N]=[${all.map(p => p+'_score')}];
+const CAPPED:[unsafe extern "C" fn(i32,i32,i32)->i32;N]=[${all.map(p => p+'_capped')}];
+const BOUNDED:[unsafe extern "C" fn(i32,i32,i32)->i32;N]=[${all.map(p => p+'_bounded')}];
+const PAIR:[unsafe extern "C" fn(i32,i32)->i32;N]=[${all.map(p => p+'_pair')}];
 const CYCLE:[unsafe extern "C" fn(i32,usize)->i32;N]=[${all.map(p => p+'_cycle4')}];
 
 fn bench<F:Copy>(name:&str, ops:[F;N], count:i32, call:impl Fn(F,i32)->i32) {
@@ -107,6 +131,21 @@ fn main() {
         bench(&format!("dot {n} lag {lag}"),DOT,(16777216/n) as i32,
             |f,_|unsafe{f(black_box(&a),black_box(&b))});
     }
+    // Independent allocations. Align each start separately and vary the
+    // second address to cover both aligned and split vector loads.
+    let other:Vec<_>=data.iter().rev().copied().collect();
+    let second=other.as_ptr().align_offset(64);
+    for n in [4096,16384,65536,262144] {
+        for offset in [0,1] {
+            let a=&data[start..][..n];
+            let b=&other[second+offset..][..n];
+            let expected=a.iter().zip(b).fold(0i32,|s,(&x,&y)|s.wrapping_add(x.wrapping_mul(y)));
+            let (a,b)=(View(a.as_ptr(),n),View(b.as_ptr(),n));
+            for f in DOT {assert_eq!(unsafe{f(&a,&b)},expected);}
+            bench(&format!("dot split {n} +{}B",offset*4),DOT,(16777216/n) as i32,
+                |f,_|unsafe{f(black_box(&a),black_box(&b))});
+        }
+    }
     for n in [127,4096,65536] {
         let s=&data[start..start+n];
         let a=View(s.as_ptr(),n);
@@ -118,14 +157,26 @@ fn main() {
     for _ in 0..65536 {
         state=state.wrapping_mul(6364136223846793005).wrapping_add(1);
         let (x,y)=(state as i32,(state>>32) as i32);
+        for f in ADD {assert_eq!(unsafe{f(x,y)},x.wrapping_add(y));}
+        for f in SMALLER {assert_eq!(unsafe{f(x,y)},x.min(y));}
         for f in SCORE {assert_eq!(unsafe{f(x,y)},if x<y{x*3+y}else{x-y*2});}
+        let z=x.rotate_left(13);
+        for f in CAPPED {assert_eq!(unsafe{f(x,y,z)},x.wrapping_add(y).min(z));}
+        for f in BOUNDED {assert_eq!(unsafe{f(x,y,z)},(if x<y{x*3+y}else{x-y*2}).min(z));}
+        for f in PAIR {assert_eq!(unsafe{f(x,y)},x.wrapping_add(y));}
         for f in CYCLE {let n=state as usize; assert_eq!(unsafe{f(x,n)},x*(n as i32)+2*((n/4) as i32)+i32::from(n%4==2));}
     }
     for n in [4,64,4096,65536] {
         bench(&format!("cycle4 {n}"),CYCLE,2000000,|f,i|unsafe{f(i,black_box(n))});
     }
     bench("cycle4 varying",CYCLE,2000000,|f,i|unsafe{f(i,black_box(i as usize))});
+    bench("add ramp",ADD,2000000,|f,i|unsafe{f(i,black_box(2000000-i))});
+    bench("smaller ramp",SMALLER,2000000,|f,i|unsafe{f(i,black_box(2000000-i))});
+    bench("smaller varying",SMALLER,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)))});
     bench("score ramp",SCORE,2000000,|f,i|unsafe{f(i,black_box(2000000-i))});
+    bench("smaller(add(x,y),z)",CAPPED,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)),i.rotate_left(13))});
+    bench("smaller(score(x,y),z)",BOUNDED,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)),i.rotate_left(13))});
+    bench("add(min,max)",PAIR,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)))});
     bench("score varying",SCORE,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)))});
 }
 `;
@@ -139,7 +190,7 @@ try {
     for (const [i, bin] of compilers.entries()) {
         const p = labels[i];
         console.log(p, inputs[i] || 'target/release/stl');
-        writeFileSync(join(dir,p+'.stl'), source.replaceAll('fn ', 'fn '+p+'_'));
+        writeFileSync(join(dir,p+'.stl'), source.replaceAll('fn ', 'fn '+p+'_') + composed(p));
         run(bin, ['build',p+'.stl','-O3','--cpu=avx2','--emit=obj','-o',p+'.o']);
     }
     writeFileSync(join(dir,'rust.rs'), rust);

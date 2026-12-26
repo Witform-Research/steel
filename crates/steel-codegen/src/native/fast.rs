@@ -51,6 +51,34 @@ enum Node {
     Select(Id, Id, Id),
 }
 
+// Normalize a signed min/max even when the operands or arms were
+// swapped. At equality both possible results have identical bits.
+fn extremum(nodes: &[Node], id: Id) -> Option<(Op, Id, Id)> {
+    let Node::Select(c, t, f) = nodes[id] else {
+        return None;
+    };
+    ordered_operands(nodes, c, t, f)
+}
+
+fn ordered_operands(nodes: &[Node], c: Id, t: Id, f: Id) -> Option<(Op, Id, Id)> {
+    let Node::Binary(op, l, r) = nodes[c] else {
+        return None;
+    };
+    let lower = match op {
+        Op::Less | Op::LessEqual => true,
+        Op::Greater | Op::GreaterEqual => false,
+        _ => return None,
+    };
+    let min = if (t, f) == (l, r) {
+        lower
+    } else if (t, f) == (r, l) {
+        !lower
+    } else {
+        return None;
+    };
+    Some((if min { Op::Less } else { Op::Greater }, l, r))
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Scalar(Id),
@@ -162,11 +190,79 @@ impl Analysis<'_> {
         self.nodes.push(n);
         Some(Sym::Expr(i))
     }
+    // Walking both arms through an inlined continuation can duplicate
+    // its final operation. Pull it back out of the diamond for scalars.
+    // The comparison stays on the original operands, including on overflow.
+    fn scalar_join(&mut self, c: Id, t: Id, f: Id) -> Option<Id> {
+        let outer = |id: Id| match self.nodes[id] {
+            Node::Binary(op @ (Op::Add | Op::Multiply | Op::Subtract), x, y) => Some((op, x, y)),
+            _ => extremum(&self.nodes, id),
+        };
+        let (op, a, b) = outer(t)?;
+        let (other, x, y) = outer(f)?;
+        if op != other {
+            return None;
+        }
+        let (yes, no, common) = if b == y {
+            (a, x, b)
+        } else if op == Op::Subtract {
+            return None;
+        } else if a == y {
+            (b, x, a)
+        } else if b == x {
+            (a, y, b)
+        } else if a == x {
+            (b, y, a)
+        } else {
+            return None;
+        };
+        let left = if yes == no {
+            yes
+        } else {
+            let Sym::Expr(v) = self.node(Node::Select(c, yes, no))? else {
+                return None;
+            };
+            v
+        };
+        // min(u,v) + max(u,v) is a permutation of u + v, even if it wraps.
+        let result = if op == Op::Add
+            && let Some((first, u, v)) = extremum(&self.nodes, left)
+            && let Some((second, p, q)) = extremum(&self.nodes, common)
+            && first != second
+            && ((u, v) == (p, q) || (u, v) == (q, p))
+        {
+            Node::Binary(Op::Add, u, v)
+        } else if matches!(op, Op::Less | Op::Greater) {
+            let Sym::Expr(cmp) = self.node(Node::Binary(op, left, common))? else {
+                return None;
+            };
+            Node::Select(cmp, left, common)
+        } else {
+            Node::Binary(op, left, common)
+        };
+        let Sym::Expr(id) = self.node(result)? else {
+            return None;
+        };
+        Some(id)
+    }
     // A join feeding a common addition is seen twice by walk. Factor the
     // accumulator back out of the select so the lanes can sum independently.
     fn choose(&mut self, c: Id, t: Id, f: Id) -> Option<Id> {
         if t == f {
             return Some(t);
+        }
+        if self.header.is_none() {
+            // Keep a direct min/max recognizable even when both operands
+            // contain a common term. The ordering is on the wrapped results.
+            if ordered_operands(&self.nodes, c, t, f).is_some() {
+                let Sym::Expr(id) = self.node(Node::Select(c, t, f))? else {
+                    return None;
+                };
+                return Some(id);
+            }
+            if let Some(result) = self.scalar_join(c, t, f) {
+                return Some(result);
+            }
         }
         let zero = |this: &mut Self| match this.node(Node::Const(0))? {
             Sym::Expr(id) => Some(id),

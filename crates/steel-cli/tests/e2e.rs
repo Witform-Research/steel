@@ -1611,6 +1611,26 @@ fn native_leaves_keep_signed_flags_full_width_counts_and_slice_edges() {
     }
     src.push_str(
         "
+        fn capped(x:i32,y:i32,t:i32)->i32{smaller(add(x,y),t)}
+        fn low_two(x:i32,y:i32,u:i32,v:i32)->i32{smaller(add(x,y),add(u,v))}
+        fn score_cap(x:i32,y:i32,t:i32)->i32{smaller(score(x,y),t)}
+        fn score_offset(x:i32,y:i32,t:i32)->i32{add(score(x,y),t)}
+        fn add_min(x:i32,y:i32,t:i32)->i32{add(smaller(x,y),t)}
+        fn sorted_sum(x:i32,y:i32)->i32{let lo=smaller(x,y);let hi=if x>y{x}else{y};add(lo,hi)}
+        fn sum3(x:i32,y:i32,t:i32)->i32{add(add(x,y),t)}
+        fn cap_const(x:i32,y:i32)->i32{smaller(add(x,y),180)}
+        fn keep_x(x:i32,y:i32)->i32{add(score(x,y),x)}
+        fn keep_cmp(x:i32,y:i32)->i32{smaller(score(x,y),x)}
+        fn keep_expr(x:i32,y:i32)->i32{smaller(score(x,y),add(x,y))}
+        fn twice_min(x:i32,y:i32)->i32{let lo=smaller(x,y);add(lo,lo)}
+        fn low_high(x:i32,y:i32,z:i32)->i32{let lo=smaller(x,y);let hi=if x>=z{x}else{z};add(lo,hi)}
+        fn high(x:i32,y:i32,u:i32,v:i32)->i32{let a=x-y;let b=u+v;if a>=b{a}else{b}}
+        fn high_rev(x:i32,y:i32,u:i32,v:i32)->i32{let a=x-y;let b=u+v;if a<b{b}else{a}}
+        fn low_rev(x:i32,y:i32,u:i32,v:i32)->i32{let a=x-y;let b=u+v;if a>b{b}else{a}}
+        fn same_term(x:i32,y:i32,z:i32)->i32{smaller(x+z,y+z)}
+        fn diff(x:i32,y:i32,z:i32)->i32{if x<y{x-z}else{y-z}}
+        fn flipped(x:i32,y:i32,z:i32)->i32{if x<y{x-z}else{z-y}}
+        fn weighted(x:i32,y:i32,z:i32)->i32{if x<y{z*x}else{y*z}}
         fn reverse(x:i32,y:i32)->i32{if y<=x{y-x*2}else{x+y*5}}
         fn wide_scale(x:i32,y:i32)->i32{if x>y{x-y*8}else{x*9+y*4}}
         fn factored(x:i32,y:i32)->i32{if x<y{x*9+y*63}else{x-y*2}}

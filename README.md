@@ -43,11 +43,11 @@ On Windows and Linux x86-64 the default `--cpu=generic` keeps the 128-bit baseli
 ```sh
 target/release/stl build examples/simd.stl -O3 --cpu=native --emit=obj -o simd.o
 node scripts/bench-report.mjs --avx2
-node scripts/bench-report.mjs docs/benchmarks/inline1-windows.txt
+node scripts/bench-report.mjs docs/benchmarks/composed1-windows.txt
 node scripts/bench-kernels.mjs --avx2
 node scripts/bench-fusion.mjs --avx2
 node scripts/bench-leaves.mjs
-node scripts/bench-consistency.mjs docs/benchmarks/products1-windows.txt docs/benchmarks/products2-windows.txt docs/benchmarks/products3-windows.txt
+node scripts/bench-consistency.mjs docs/benchmarks/composed1-windows.txt docs/benchmarks/composed2-windows.txt docs/benchmarks/composed3-windows.txt
 ```
 
 The 40-case report enables AVX2 for both Steel and Rust. The separate kernel benchmark compares two Steel builds. See [measurements and limitations](docs/performance.md) for timings, short [leaf functions](examples/small.stl) and the cases Rust wins.

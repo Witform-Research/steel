@@ -5,6 +5,26 @@ struct View(*const i32, usize);
 
 unsafe extern "C" {
     fn score(x: i32, y: i32) -> i32;
+    fn capped(x: i32, y: i32, t: i32) -> i32;
+    fn low_two(x: i32, y: i32, u: i32, v: i32) -> i32;
+    fn score_cap(x: i32, y: i32, t: i32) -> i32;
+    fn score_offset(x: i32, y: i32, t: i32) -> i32;
+    fn add_min(x: i32, y: i32, t: i32) -> i32;
+    fn sorted_sum(x: i32, y: i32) -> i32;
+    fn sum3(x: i32, y: i32, t: i32) -> i32;
+    fn cap_const(x: i32, y: i32) -> i32;
+    fn keep_x(x: i32, y: i32) -> i32;
+    fn keep_cmp(x: i32, y: i32) -> i32;
+    fn keep_expr(x: i32, y: i32) -> i32;
+    fn twice_min(x: i32, y: i32) -> i32;
+    fn low_high(x: i32, y: i32, z: i32) -> i32;
+    fn high(x: i32, y: i32, u: i32, v: i32) -> i32;
+    fn high_rev(x: i32, y: i32, u: i32, v: i32) -> i32;
+    fn low_rev(x: i32, y: i32, u: i32, v: i32) -> i32;
+    fn same_term(x: i32, y: i32, z: i32) -> i32;
+    fn diff(x: i32, y: i32, z: i32) -> i32;
+    fn flipped(x: i32, y: i32, z: i32) -> i32;
+    fn weighted(x: i32, y: i32, z: i32) -> i32;
     fn wide_scale(x: i32, y: i32) -> i32;
     fn factored(x: i32, y: i32) -> i32;
     fn alt_scale(x: i32, y: i32) -> i32;
@@ -29,10 +49,30 @@ fn check(x: i32, y: i32, n: usize) {
     let cycle = a * W(n as i32) + W(2) * W((n / 4) as i32) + W(i32::from(n % 4 == 2));
     // All scalar inputs, including the extrema, are legal at this ABI.
     unsafe {
-        assert_eq!(
-            W(score(x, y)),
-            if x < y { a * W(3) + b } else { a - b * W(2) }
-        );
+        let expected = if x < y { a * W(3) + b } else { a - b * W(2) };
+        assert_eq!(W(score(x, y)), expected);
+        let (u, v) = (n as i32, (n >> 32) as i32);
+        let other = W(u) + W(v);
+        assert_eq!(W(capped(x, y, u)), (a + b).min(W(u)));
+        assert_eq!(W(low_two(x, y, u, v)), (a + b).min(other));
+        assert_eq!(W(score_cap(x, y, u)), expected.min(W(u)));
+        assert_eq!(W(score_offset(x, y, u)), expected + W(u));
+        assert_eq!(W(add_min(x, y, u)), a.min(b) + W(u));
+        assert_eq!(W(sorted_sum(x, y)), a + b);
+        assert_eq!(W(sum3(x, y, u)), a + b + W(u));
+        assert_eq!(W(cap_const(x, y)), (a + b).min(W(180)));
+        assert_eq!(W(keep_x(x, y)), expected + a);
+        assert_eq!(W(keep_cmp(x, y)), expected.min(a));
+        assert_eq!(W(keep_expr(x, y)), expected.min(a + b));
+        assert_eq!(W(twice_min(x, y)), a.min(b) * W(2));
+        assert_eq!(W(low_high(x, y, u)), a.min(b) + a.max(W(u)));
+        assert_eq!(W(high(x, y, u, v)), (a - b).max(other));
+        assert_eq!(W(high_rev(x, y, u, v)), (a - b).max(other));
+        assert_eq!(W(low_rev(x, y, u, v)), (a - b).min(other));
+        assert_eq!(W(same_term(x, y, u)), (a + W(u)).min(b + W(u)));
+        assert_eq!(W(diff(x, y, u)), a.min(b) - W(u));
+        assert_eq!(W(flipped(x, y, u)), if x < y { a - W(u) } else { W(u) - b });
+        assert_eq!(W(weighted(x, y, u)), a.min(b) * W(u));
         assert_eq!(
             W(reverse(x, y)),
             if y <= x { b - a * W(2) } else { a + b * W(5) }

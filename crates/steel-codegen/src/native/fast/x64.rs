@@ -16,9 +16,14 @@ const INPUT: [AsmRegister64; 2] = [rcx, rdx];
 const INPUT: [AsmRegister64; 2] = [rdi, rsi];
 
 #[cfg(windows)]
-const INT: [AsmRegister32; 4] = [ecx, edx, r8d, r9d];
+const INT: [AsmRegister32; WIDE.len()] = [ecx, edx, r8d, r9d];
 #[cfg(not(windows))]
-const INT: [AsmRegister32; 6] = [edi, esi, edx, ecx, r8d, r9d];
+const INT: [AsmRegister32; WIDE.len()] = [edi, esi, edx, ecx, r8d, r9d];
+
+#[cfg(windows)]
+const WIDE: [AsmRegister64; 4] = [rcx, rdx, r8, r9];
+#[cfg(not(windows))]
+const WIDE: [AsmRegister64; 6] = [rdi, rsi, rdx, rcx, r8, r9];
 
 pub(super) fn encode(plan: &Plan, avx2: bool) -> Encoded<Option<Vec<u8>>> {
     let mut a = CodeAssembler::new(64)?;
@@ -32,9 +37,14 @@ pub(super) fn encode(plan: &Plan, avx2: bool) -> Encoded<Option<Vec<u8>>> {
         Action::Stateful(root) => periodic::stateful(&mut a, plan, root)?,
         Action::Scalar(root) => {
             let mut budget = 12;
-            if !difference_select(&mut a, plan, root)?
-                && !expression(&mut a, plan, root, &[eax, r10d, r11d], &mut budget)?
-            {
+            if !expression(
+                &mut a,
+                plan,
+                root,
+                &[eax, r10d, r11d],
+                [true; 2],
+                &mut budget,
+            )? {
                 return Ok(None);
             }
             a.ret()?;
@@ -63,12 +73,17 @@ fn conditional_move(op: Op, when_true: bool) -> Option<ConditionalMove> {
     })
 }
 
-// At the root both input registers die. If one arm is (x - y) or
+// When x dies here and one arm is (x - y) or
 // (x - y) - y, use SUB to produce both the difference and exactly the
 // flags of CMP. Factor the last subtraction out of the selection so that
 // nothing between SUB and CMOV clobbers flags. This works for signed
 // overflow too, because signed CMOV tests SF and OF together.
-fn difference_select(a: &mut CodeAssembler, p: &Plan, root: Id) -> Encoded<bool> {
+fn difference_select(
+    a: &mut CodeAssembler,
+    p: &Plan,
+    root: Id,
+    disposable: [bool; 2],
+) -> Encoded<bool> {
     let Node::Select(c, yes, no) = p.nodes[root] else {
         return Ok(false);
     };
@@ -78,7 +93,7 @@ fn difference_select(a: &mut CodeAssembler, p: &Plan, root: Id) -> Encoded<bool>
     let (Node::Arg(i), Node::Arg(j)) = (&p.nodes[l], &p.nodes[r]) else {
         return Ok(false);
     };
-    if i == j || *i >= INPUT.len() || *j >= INPUT.len() {
+    if i == j || *i >= INPUT.len() || *j >= INPUT.len() || !disposable[*i] {
         return Ok(false);
     }
     let (x, y) = (INT[*i], INT[*j]);
@@ -147,13 +162,28 @@ fn difference_select(a: &mut CodeAssembler, p: &Plan, root: Id) -> Encoded<bool>
     Ok(false)
 }
 
-// Arguments stay live in their original registers. Only the three
-// disjoint temporaries below may ever be overwritten by a scalar tree.
+// A left subtree can reuse an input only if every operation still to
+// execute will leave that input unread. Be conservative for a complex
+// sibling. Only the first two arguments can be consumed by difference_select.
+fn before_rhs(mut disposable: [bool; 2], rhs: &Node) -> [bool; 2] {
+    match rhs {
+        Node::Arg(i) => {
+            if let Some(slot) = disposable.get_mut(*i) {
+                *slot = false;
+            }
+        }
+        Node::Const(_) => {}
+        _ => return [false; 2],
+    }
+    disposable
+}
+
 fn expression(
     a: &mut CodeAssembler,
     p: &Plan,
     id: Id,
     scratch: &[AsmRegister32],
+    disposable: [bool; 2],
     budget: &mut usize,
 ) -> Encoded<bool> {
     let Some((&out, rest)) = scratch.split_first() else {
@@ -169,22 +199,22 @@ fn expression(
         Node::Arg(i) if i < INT.len() => a.mov(out, INT[i])?,
         Node::Binary(op @ (Op::Add | Op::Subtract | Op::Multiply), l, r) => {
             if let Node::Arg(i) = p.nodes[l]
-                && i < INPUT.len()
+                && i < WIDE.len()
             {
                 match (op, &p.nodes[r]) {
-                    (Op::Add, Node::Arg(j)) if *j < INPUT.len() => {
-                        a.lea(out, ptr(INPUT[i] + INPUT[*j]))?;
+                    (Op::Add, Node::Arg(j)) if *j < WIDE.len() => {
+                        a.lea(out, ptr(WIDE[i] + WIDE[*j]))?;
                         return Ok(true);
                     }
                     (Op::Add, Node::Const(n)) => {
-                        a.lea(out, ptr(INPUT[i] + *n))?;
+                        a.lea(out, ptr(WIDE[i] + *n))?;
                         return Ok(true);
                     }
                     (Op::Multiply, Node::Const(scale)) => {
                         match *scale {
                             2 | 3 | 5 | 9 => {
                                 let factor = if *scale == 2 { 1 } else { *scale - 1 };
-                                a.lea(out, ptr(INPUT[i] + INPUT[i] * factor))?;
+                                a.lea(out, ptr(WIDE[i] + WIDE[i] * factor))?;
                             }
                             n => a.imul_3(out, INT[i], n)?,
                         }
@@ -193,7 +223,14 @@ fn expression(
                     _ => {}
                 }
             }
-            if !expression(a, p, l, scratch, budget)? {
+            if !expression(
+                a,
+                p,
+                l,
+                scratch,
+                before_rhs(disposable, &p.nodes[r]),
+                budget,
+            )? {
                 return Ok(false);
             }
             // x - 2*y needs no additional live scratch register when y
@@ -217,7 +254,7 @@ fn expression(
             } else {
                 let rhs = match p.nodes[r] {
                     Node::Arg(i) if i < INT.len() => INT[i],
-                    _ if expression(a, p, r, rest, budget)? => rest[0],
+                    _ if expression(a, p, r, rest, [false; 2], budget)? => rest[0],
                     _ => return Ok(false),
                 };
                 match op {
@@ -227,19 +264,51 @@ fn expression(
                 }
             }
         }
+        Node::Select(_, _, _) if out == eax && difference_select(a, p, id, disposable)? => {}
         Node::Select(c, t, f) => {
+            // Reuse the actual compared values. Never compare the inputs
+            // to a wrapping sum as a substitute for comparing the result.
+            if let Some((op, l, r)) = super::extremum(&p.nodes, id) {
+                if !expression(
+                    a,
+                    p,
+                    l,
+                    scratch,
+                    before_rhs(disposable, &p.nodes[r]),
+                    budget,
+                )? {
+                    return Ok(false);
+                }
+                let rhs = match p.nodes[r] {
+                    Node::Arg(i) if i < INT.len() => INT[i],
+                    _ if expression(a, p, r, rest, [false; 2], budget)? => rest[0],
+                    _ => return Ok(false),
+                };
+                // For a plain min/max, compare the incoming arguments in parallel with MOV.
+                let lhs = match p.nodes[l] {
+                    Node::Arg(i) if i < INT.len() => INT[i],
+                    _ => out,
+                };
+                a.cmp(lhs, rhs)?;
+                if op == Op::Less {
+                    a.cmovg(out, rhs)?;
+                } else {
+                    a.cmovl(out, rhs)?;
+                }
+                return Ok(true);
+            }
             let Node::Binary(op, l, r) = p.nodes[c] else {
                 return Ok(false);
             };
             let Node::Arg(i) = p.nodes[l] else {
                 return Ok(false);
             };
-            if i >= INT.len() || !expression(a, p, f, scratch, budget)? {
+            if i >= INT.len() || !expression(a, p, f, scratch, [false; 2], budget)? {
                 return Ok(false);
             }
             let yes = match p.nodes[t] {
                 Node::Arg(j) if j < INT.len() => INT[j],
-                _ if expression(a, p, t, rest, budget)? => rest[0],
+                _ if expression(a, p, t, rest, [false; 2], budget)? => rest[0],
                 _ => return Ok(false),
             };
             match p.nodes[r] {
