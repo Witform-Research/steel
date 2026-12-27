@@ -2,6 +2,10 @@ use super::*;
 use steel_span::FileId;
 
 fn program(src: &str) -> MirProgram {
+    named_program(src).0
+}
+
+fn named_program(src: &str) -> (MirProgram, Interner) {
     let mut names = Interner::new();
     let ast = steel_parser::parse_source(src, FileId(0), &mut names).unwrap();
     let hir = steel_hir::lower(&ast, &names).unwrap();
@@ -9,7 +13,14 @@ fn program(src: &str) -> MirProgram {
     let mut mir = steel_mir::lower(&typed).unwrap();
     steel_mir::simplify(&mut mir);
     steel_mir::verify(&mir).unwrap();
-    mir
+    (mir, names)
+}
+
+fn by_name<'a>(p: &'a MirProgram, names: &Interner, name: &str) -> &'a MirFunction {
+    p.functions
+        .iter()
+        .find(|f| names.resolve(f.name) == Some(name))
+        .unwrap()
 }
 #[cfg(all(
     target_arch = "x86_64",
@@ -405,6 +416,119 @@ fn preserves_conditional_traps_and_observable_effects() {
     ] {
         assert!(analyze(&program(src).functions[0]).is_none(), "{src}");
     }
+}
+
+#[test]
+fn multi_stream_domains_remap_guards_and_share_work() {
+    let src = include_str!("../../../../../examples/streams.stl");
+    let (p, names) = named_program(&format!(
+        "{src}
+        fn alias(a:&[i32])->i32{{cross(a,a)}}
+        fn remap(a:&[i32],b:&[i32])->i32{{weighted(b,a)}}
+        fn dead(a:&[i32],b:&[i32])->i32{{let unused=cross(a,b);energy(a)}}
+        fn diff(a:&[i32],b:&[i32],n:usize)->i32{{prefix(a,b,n)-prefix(b,a,n)}}
+        fn independent(a:&[i32],b:&[i32],n:usize)->i32{{prefix(a,b,n)+cross(a,b)}}
+        fn unequal(a:&[i32],b:&[i32])->i32{{prefix(a,b,8)+prefix(b,a,16)}}
+        fn conditional(a:&[i32],b:&[i32],x:i32)->i32{{if x>0{{cross(a,b)}}else{{energy(a)}}}}
+        fn dependent(a:&[i32],b:&[i32])->i32{{cross(a,b)*energy(a)}}"
+    ));
+    let plans = fusion::module_plans(&p);
+    let plan = |name: &str| &plans[&by_name(&p, &names, name).def_id];
+    for name in ["independent", "unequal", "conditional", "dependent"] {
+        assert!(
+            !plans.contains_key(&by_name(&p, &names, name).def_id),
+            "{name}"
+        );
+    }
+    assert_eq!(plan("prefix").limit, Some(Limit::Arg(2)));
+    for name in [
+        "pipeline",
+        "features",
+        "cross",
+        "weighted",
+        "cancelled",
+        "stages",
+        "dead",
+    ] {
+        let p = plan(name);
+        assert_eq!(p.limit, Some(Limit::Len(0)));
+        assert_eq!(p.checked, [0, 1]);
+    }
+    let dead = plan("dead");
+    let Action::Vector { term, .. } = dead.action else {
+        unreachable!()
+    };
+    assert_eq!(dead.data_inputs(term).collect::<Vec<_>>(), [0]);
+    assert!(matches!(
+        plan("weighted").action,
+        Action::Vector { weight: 5, .. }
+    ));
+    let cancelled = plan("cancelled");
+    assert!(matches!(cancelled.action, Action::Vector { weight: 0, .. }));
+    assert_eq!(
+        cancelled.nodes[cancelled.initial.unwrap()],
+        Node::Const(-24)
+    );
+    assert_eq!(plan("alias").checked, [0]);
+    assert_eq!(plan("remap").limit, Some(Limit::Len(1)));
+    assert_eq!(plan("remap").checked, [1, 0]);
+    assert_eq!(plan("diff").limit, Some(Limit::Arg(2)));
+    assert!(matches!(
+        plan("diff").action,
+        Action::Vector { weight: 0, .. }
+    ));
+    // A second index or a changed accumulator must invalidate the
+    // proof even when the final expression would cancel it.
+    for bad in [
+        src.replace("k < a.len()", "k < b.len()"),
+        src.replace("z + a[k] * b[k]", "z + x * b[k]"),
+        src.replace("k = k + 1", "k = k + 2"),
+        src.replace("b[j] * a[j]", "b[j+1] * a[j]"),
+    ] {
+        let (changed, names) = named_program(&bad);
+        assert!(
+            !fusion::module_plans(&changed)
+                .contains_key(&by_name(&changed, &names, "stages").def_id)
+        );
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn fused_stream_kernels_remove_calls_and_keep_the_guard_on_zero_weight() {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic as M};
+    let (p, names) = named_program(include_str!("../../../../../examples/streams.stl"));
+    let plans = fusion::module_plans(&p);
+    let ops = |name: &str| {
+        let f = by_name(&p, &names, name);
+        let code = plans[&f.def_id].leaf(true, f.span).unwrap().unwrap();
+        Decoder::new(64, &code, DecoderOptions::NONE)
+            .into_iter()
+            .map(|i| i.mnemonic())
+            .take_while(|&m| m != M::Ret)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ops("cancelled"), [M::Mov, M::Cmp, M::Ja, M::Mov]);
+    for i in ["pipeline", "features", "stages"] {
+        let ins = ops(i);
+        assert!(!ins.contains(&M::Call));
+        let start = ins.iter().position(|&m| m == M::Vmovdqu).unwrap();
+        assert!(ins.iter().position(|&m| m == M::Ja).unwrap() < start);
+        let lane = &ins[start..ins.iter().position(|&m| m == M::Jb).unwrap()];
+        assert_eq!(lane.iter().filter(|&&m| m == M::Vmovdqu).count(), 8);
+        assert_eq!(lane.iter().filter(|&&m| m == M::Vpmulld).count(), 4);
+    }
+    assert!(ops("minimum").contains(&M::Vpminsd));
+    assert!(ops("maximum").contains(&M::Vpmaxsd));
+    assert!(
+        !ops("envelope")
+            .iter()
+            .any(|m| matches!(m, M::Vpblendvb | M::Vpminsd | M::Vpmaxsd))
+    );
 }
 
 #[test]

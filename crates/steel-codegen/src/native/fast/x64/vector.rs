@@ -136,7 +136,7 @@ fn window_batch(a: &mut CodeAssembler, base: AsmRegister64, lag: usize) -> Encod
     Ok(())
 }
 
-pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> Encoded<bool> {
+pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, weight: i32) -> Encoded<bool> {
     if p.checked.iter().any(|&i| i >= INPUT.len()) {
         return Ok(false);
     }
@@ -149,7 +149,7 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
         });
     // Capture invariant scalar arguments before reusing ABI registers for
     // the limit and index. Both paths share exactly the same guards.
-    let mixed = if simple.is_none() {
+    let mixed = if simple.is_none() && weight != 0 {
         let Some(kernel) = mixed::Kernel::schedule(p, id) else {
             return Ok(false);
         };
@@ -184,12 +184,25 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
             guard = true;
         }
     }
-    for &i in &p.checked {
+    if weight == 0 {
+        // The result cancelled, but an undersized descriptor still traps.
+        let Some(Node::Const(n)) = initial else {
+            return Ok(false);
+        };
+        a.mov(eax, *n)?;
+        a.ret()?;
+        if guard {
+            a.set_label(&mut trap)?;
+            a.ud2()?;
+        }
+        return Ok(true);
+    }
+    for i in p.data_inputs(id) {
         a.mov(INPUT[i], qword_ptr(INPUT[i]))?;
     }
 
     if let Some(kernel) = mixed {
-        kernel.emit(a, subtract, p.hot_len)?;
+        kernel.emit(a, weight, p.hot_len)?;
         if guard {
             a.set_label(&mut trap)?;
             a.ud2()?;
@@ -348,6 +361,10 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
     a.vpaddd(ymm0, ymm0, ymm1)?;
     a.vpaddd(ymm2, ymm2, ymm3)?;
     a.vpaddd(ymm0, ymm0, ymm2)?;
+    // A whole number of batches needs neither the vector remainder
+    // loop nor the partial-vector mask.
+    a.test(r8d, r8d)?;
+    a.je(reduce)?;
     a.set_label(&mut vectors)?;
     a.mov(r10, r8)?;
     a.and(r10, -8)?;
@@ -421,9 +438,7 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, subtract: bool) -> E
         }
     }
     a.set_label(&mut finish)?;
-    if subtract {
-        a.neg(eax)?;
-    }
+    scale_sum(a, weight)?;
     if initial != 0 {
         a.add(eax, initial)?;
     }

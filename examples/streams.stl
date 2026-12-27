@@ -1,0 +1,96 @@
+fn pipeline(a: &[i32], b: &[i32]) -> i32 {
+    features(a, b) + features(a, b) - energy(a)
+}
+
+fn minimum(a: &[i32], b: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut s = 0;
+    while i < a.len() {
+        let x = a[i];
+        let y = b[i];
+        s = s + if x < y { x } else { y };
+        i = i + 1;
+    }
+    s
+}
+
+fn maximum(a: &[i32], b: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut s = 0;
+    while i < a.len() {
+        let x = a[i];
+        let y = b[i];
+        s = s + if y >= x { y } else { x };
+        i = i + 1;
+    }
+    s
+}
+
+fn envelope(a: &[i32], b: &[i32]) -> i32 {
+    minimum(a, b) + maximum(a, b)
+}
+
+fn features(a: &[i32], b: &[i32]) -> i32 {
+    energy(a) + cross(a, b)
+}
+
+fn energy(a: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut s = 3;
+    while i < a.len() {
+        let x = a[i];
+        s = s + x * x;
+        i = i + 1;
+    }
+    s
+}
+
+fn cross(a: &[i32], b: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut s = 5;
+    while i < a.len() {
+        s = s + a[i] * b[i];
+        i = i + 1;
+    }
+    s
+}
+
+fn prefix(a: &[i32], b: &[i32], n: usize) -> i32 {
+    let mut i: usize = 0;
+    let mut s = 7;
+    while i < n {
+        s = s - b[i] * a[i];
+        i = i + 1;
+    }
+    s
+}
+
+fn weighted(a: &[i32], b: &[i32]) -> i32 {
+    3 * cross(a, b) - 2 * prefix(b, a, a.len())
+}
+
+fn cancelled(a: &[i32], b: &[i32]) -> i32 {
+    weighted(a, b) - cross(a, b) * 5
+}
+
+fn stages(a: &[i32], b: &[i32]) -> i32 {
+    let mut i: usize = 0;
+    let mut x = 3;
+    while i < a.len() {
+        x = x + a[i] * a[i];
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    let mut y = 5;
+    while j < a.len() {
+        y = y + b[j] * a[j];
+        j = j + 1;
+    }
+    let mut k: usize = 0;
+    let mut z = 5;
+    while k < a.len() {
+        z = z + a[k] * b[k];
+        k = k + 1;
+    }
+    x + y + z
+}

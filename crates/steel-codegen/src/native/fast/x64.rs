@@ -28,7 +28,7 @@ const WIDE: [AsmRegister64; 6] = [rdi, rsi, rdx, rcx, r8, r9];
 pub(super) fn encode(plan: &Plan, avx2: bool) -> Encoded<Option<Vec<u8>>> {
     let mut a = CodeAssembler::new(64)?;
     let supported = match plan.action {
-        Action::Vector { term, subtract } if avx2 => vector::emit(&mut a, plan, term, subtract)?,
+        Action::Vector { term, weight } if avx2 => vector::emit(&mut a, plan, term, weight)?,
         Action::Periodic {
             term,
             subtract,
@@ -56,6 +56,17 @@ pub(super) fn encode(plan: &Plan, avx2: bool) -> Encoded<Option<Vec<u8>>> {
         Ok(Some(a.assemble(0)?))
     } else {
         Ok(None)
+    }
+}
+
+// Apply the loop-invariant multiplier just once, including scalar tails.
+fn scale_sum(a: &mut CodeAssembler, weight: i32) -> Encoded<()> {
+    match weight {
+        1 => Ok(()),
+        -1 => a.neg(eax),
+        2 => a.add(eax, eax),
+        3 | 5 | 9 => a.lea(eax, ptr(rax + rax * (weight - 1))),
+        _ => a.imul_3(eax, eax, weight),
     }
 }
 

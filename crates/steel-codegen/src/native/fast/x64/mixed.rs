@@ -21,6 +21,8 @@ enum Calc {
     Mul,
     Gt,
     Eq,
+    Min,
+    Max,
 }
 
 enum Step {
@@ -56,7 +58,9 @@ impl Kernel {
                     depend(r);
                 }
                 Node::Select(c, t, f) => {
-                    depend(c);
+                    if super::super::extremum(nodes, i).is_none() {
+                        depend(c);
+                    }
                     depend(t);
                     depend(f);
                 }
@@ -112,15 +116,25 @@ impl Kernel {
                     let Node::Binary(op, ..) = nodes[c] else {
                         return None;
                     };
-                    let (t, f) = if matches!(op, Op::LessEqual | Op::GreaterEqual | Op::NotEqual) {
-                        (f, t)
+                    if let Some((order, ..)) = super::super::extremum(nodes, i) {
+                        let op = if order == Op::Less {
+                            Calc::Min
+                        } else {
+                            Calc::Max
+                        };
+                        Step::Binary(op, regs[t]?, regs[f]?)
                     } else {
-                        (t, f)
-                    };
-                    Step::Blend {
-                        mask: regs[c]?,
-                        yes: regs[t]?,
-                        no: regs[f]?,
+                        let (t, f) =
+                            if matches!(op, Op::LessEqual | Op::GreaterEqual | Op::NotEqual) {
+                                (f, t)
+                            } else {
+                                (t, f)
+                            };
+                        Step::Blend {
+                            mask: regs[c]?,
+                            yes: regs[t]?,
+                            no: regs[f]?,
+                        }
                     }
                 }
                 _ => return None,
@@ -173,6 +187,8 @@ impl Kernel {
                         Calc::Mul => a.vpmulld(out, l, r)?,
                         Calc::Gt => a.vpcmpgtd(out, l, r)?,
                         Calc::Eq => a.vpcmpeqd(out, l, r)?,
+                        Calc::Min => a.vpminsd(out, l, r)?,
+                        Calc::Max => a.vpmaxsd(out, l, r)?,
                     }
                 }
                 Step::Blend { mask, yes, no } => {
@@ -183,12 +199,7 @@ impl Kernel {
         Ok(())
     }
 
-    pub(super) fn emit(
-        &self,
-        a: &mut CodeAssembler,
-        subtract: bool,
-        hot: Option<i32>,
-    ) -> Encoded<()> {
+    pub(super) fn emit(&self, a: &mut CodeAssembler, weight: i32, hot: Option<i32>) -> Encoded<()> {
         let mut pair = a.create_label();
         let mut single = a.create_label();
         let mut reduce = a.create_label();
@@ -212,12 +223,26 @@ impl Kernel {
         a.mov(r10, r8)?;
         a.and(r10, -16)?;
         a.je(single)?;
-        a.set_label(&mut pair)?;
-        self.evaluate(a, 0, false)?;
-        a.vpaddd(ymm0, ymm0, self.output.wide())?;
-        self.evaluate(a, 32, false)?;
-        a.vpaddd(ymm1, ymm1, self.output.wide())?;
-        a.add(r9, 16)?;
+        let emit_pair = |a: &mut CodeAssembler| -> Encoded<()> {
+            self.evaluate(a, 0, false)?;
+            a.vpaddd(ymm0, ymm0, self.output.wide())?;
+            self.evaluate(a, 32, false)?;
+            a.vpaddd(ymm1, ymm1, self.output.wide())?;
+            a.add(r9, 16)
+        };
+        // Unroll small schedules only. The odd entry consumes exactly
+        // one pair, then every backedge consumes two more pairs.
+        if self.steps.len() <= 8 {
+            let mut half = a.create_label();
+            a.test(r10b, 16)?;
+            a.jne(half)?;
+            a.set_label(&mut pair)?;
+            emit_pair(a)?;
+            a.set_label(&mut half)?;
+        } else {
+            a.set_label(&mut pair)?;
+        }
+        emit_pair(a)?;
         a.cmp(r9, r10)?;
         a.jb(pair)?;
         a.vpaddd(ymm0, ymm0, ymm1)?;
@@ -246,9 +271,7 @@ impl Kernel {
         a.set_label(&mut done)?;
         a.vmovd(eax, xmm0)?;
         a.vzeroupper()?;
-        if subtract {
-            a.neg(eax)?;
-        }
+        scale_sum(a, weight)?;
         a.add(eax, r11d)?;
         a.ret()
     }

@@ -43,14 +43,15 @@ On Windows and Linux x86-64 the default `--cpu=generic` keeps the 128-bit baseli
 ```sh
 target/release/stl build examples/simd.stl -O3 --cpu=native --emit=obj -o simd.o
 node scripts/bench-report.mjs --avx2
-node scripts/bench-report.mjs docs/benchmarks/composed1-windows.txt
+node scripts/bench-report.mjs docs/benchmarks/streams1-windows.txt
 node scripts/bench-kernels.mjs --avx2
 node scripts/bench-fusion.mjs --avx2
 node scripts/bench-leaves.mjs
-node scripts/bench-consistency.mjs docs/benchmarks/composed1-windows.txt docs/benchmarks/composed2-windows.txt docs/benchmarks/composed3-windows.txt
+node scripts/bench-streams.mjs
+node scripts/bench-consistency.mjs docs/benchmarks/streams1-windows.txt docs/benchmarks/streams2-windows.txt docs/benchmarks/streams3-windows.txt
 ```
 
-The 40-case report enables AVX2 for both Steel and Rust. The separate kernel benchmark compares two Steel builds. See [measurements and limitations](docs/performance.md) for timings, short [leaf functions](examples/small.stl) and the cases Rust wins.
+The 40-case report enables AVX2 for both Steel and Rust. The separate [stream benchmark](scripts/bench-streams.mjs) compares multi-function Steel programs with manually fused Rust formulas. Pass two Steel compiler paths to compare builds. See [measurements and limitations](docs/performance.md) for timings, short [leaf functions](examples/small.stl) and the cases Rust wins.
 
 One example sums the product of two repeating signals. A billion requested samples produce `1999999997`. The optimizer evaluates only one 15-element period. The host requires zero bytes of shadow stack.
 

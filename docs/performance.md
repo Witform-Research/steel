@@ -17,6 +17,64 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
+## Whole-program fusion across multiple inputs
+
+The [stream programs](../examples/streams.stl) exercise nested calls, adjacent loops, shared products, signed minima and maxima, and cancellation across calls. The [selector](ir-spec.md#reduction-fusion) fuses compatible ranges, keeps the original length checks and drops unnecessary element loads. These programs are measured separately from the unchanged 40-case matrix.
+
+### Whole-program measurements
+
+The [driver](../scripts/bench-streams.mjs) links the previous compiler's output (`4c149ea`), the new objects and hand-fused Rust formulas into the same executable. All three implementations receive immutable slices of equal length from independent allocations. The driver calls through one indirect call site, checks results and timed checksums, calibrates batch sizes and discards a warmup rotation. Each cell below shows median nanoseconds per call in [forward](benchmarks/streams-pair1-windows.txt) / [reverse](benchmarks/streams-pair2-windows.txt) Steel link order. Absolute times shifted substantially. Compare values within the same run.
+
+| Program and elements | Earlier Steel | Current Steel | Hand-fused Rust | Earlier / current Steel |
+| --- | ---: | ---: | ---: | ---: |
+| pipeline 4096 | 2180.273 / 1365.723 | 635.840 / 350.488 | 627.441 / 292.627 | 3.43× / 3.90× |
+| pipeline 65536 | 42440.625 / 20915.625 | 12476.562 / 6061.719 | 12271.875 / 6050.781 | 3.40× / 3.45× |
+| stages 4096 | 15292.969 / 7195.312 | 465.967 / 245.325 | 484.961 / 246.643 | 32.82× / 29.33× |
+| features 4096 | 885.059 / 389.600 | 509.326 / 232.666 | 509.375 / 237.488 | 1.74× / 1.67× |
+| weighted 4096 | 748.291 / 429.443 | 463.281 / 201.965 | 298.242 / 205.420 | 1.62× / 2.13× |
+| envelope 4096 | 1648.242 / 722.705 | 580.859 / 241.455 | 539.502 / 245.337 | 2.84× / 2.99× |
+| cancelled 4096 | 1489.062 / 592.188 | 3.558 / 1.394 | 3.561 / 1.435 | 418.51× / 424.81× |
+
+Across six programs, three lengths and both link orders, the new compiler was faster than previous Steel in **36/36** comparisons and faster than hand-fused Rust in **23/36**. For 4096 elements, combining three adjacent loops in `stages` reduced time by a factor of 29–33 relative to earlier Steel. The nested `pipeline` gained 3.4–3.9× at this size, while Rust led in both orders. In `cancelled` both new Steel and Rust check the second length and return a constant. This removes work proportional to the input length, so the large ratio there does not describe general throughput.
+
+[Machine-code tests](../crates/steel-codegen/src/native/fast/tests.rs) confirm that a full 32-element iteration of the fused product uses eight vector loads, four vector multiplications and no calls. [Native execution tests](../crates/steel-cli/tests/fixtures/streams.rs) compare against independent wrapping results and exercise short, overlapping, disjoint and aliased inputs. They require traps for insufficient lengths after partial or full cancellation, including for a count of 2^32.
+
+### Original 40-case matrix
+
+All measurements here used Windows x86-64 on logical CPU 2 of an Intel Core i5-12450HX. Steel used `-O3 --cpu=avx2` with no profile. Rust 1.99.0 used `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`. Periodic workloads still use the matched Rust column.
+
+| Report | Steel lower median | Rust lower median | Steel lower every round |
+| --- | ---: | ---: | ---: |
+| [Run 1](benchmarks/streams1-windows.txt) | 34 | 6 | 26 |
+| [Run 2](benchmarks/streams2-windows.txt) | 37 | 3 | 28 |
+| [Run 3](benchmarks/streams3-windows.txt) | 36 | 4 | 29 |
+
+Steel led all three medians in **33/40** cases, including all 21 SIMD cases. It won every round in **20/40** cases and 307 of 360 individual comparisons. The [previous series](#composed-arithmetic-and-separate-dot-product-inputs) measured 32, 23 and 314 respectively. The number of repeatable median wins increased by one, while round-level consistency fell. The three standalone scalar cases still favor Rust on every median. They call exported functions directly and do not exercise interprocedural fusion.
+
+Each percentage is the median of three values of `100 * (1 - Steel time / Rust time)`. Negative values favor Rust. The table includes every case that lost a median.
+
+| Case | Run 1 | Run 2 | Run 3 | Steel rounds won |
+| --- | ---: | ---: | ---: | ---: |
+| sum 65536 aligned | 5.3% | 1.9% | 3.6% | 7/9 |
+| dot 4096 aligned | 1.4% | 3.9% | 0.3% | 6/9 |
+| dot 65536 aligned | 28.1% | 22.8% | 17.9% | 8/9 |
+| positive 4096 aligned | 1.3% | 0.3% | 1.4% | 7/9 |
+| mixed 64 | −4.1% | 4.3% | 7.8% | 6/9 |
+| mixed 4096 | −0.5% | 0.5% | 1.3% | 5/9 |
+| feedback 65536 | −7.3% | 1.3% | 4.1% | 7/9 |
+| branch 64 | 1.6% | 6.7% | −1.2% | 7/9 |
+| add | −9.1% | −8.3% | −8.0% | 2/9 |
+| smaller | −2.4% | −1.5% | −3.9% | 2/9 |
+| score | −12.3% | −0.8% | −0.4% | 2/9 |
+
+Build the release CLI and run the following commands on an AVX2 host. Pass paths to two compiler builds in either order to `bench-streams.mjs` to compare revisions. The last command checks the three saved matrix reports.
+
+```sh
+node scripts/bench-streams.mjs
+node scripts/bench-report.mjs --avx2
+node scripts/bench-consistency.mjs docs/benchmarks/streams1-windows.txt docs/benchmarks/streams2-windows.txt docs/benchmarks/streams3-windows.txt
+```
+
 ## Composed arithmetic and separate dot-product inputs
 
 The [native selector](ir-spec.md#arithmetic-in-a-scalar-selection) now keeps computed minima and maxima in registers, including sums formed by inlined calls. On Windows x86-64, `smaller(add(x,y),z)` went from eight instructions to four, with no frame setup. `smaller(score(x,y),z)` computes one score and applies one cap. The subtract that sets the signed flags may overwrite an argument only after its last use. For the same two operands, summing their minimum and maximum emits a single `lea` and `ret`.

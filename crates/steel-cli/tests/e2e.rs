@@ -1575,6 +1575,91 @@ fn rejects_malformed_profiles_and_incompatible_modes_before_emitting() {
     assert!(!output.exists());
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn fused_streams_preserve_checked_accesses_after_cancellation() {
+    let temp = TestDirectory::new();
+    let src = temp.join("streams.stl");
+    fs::write(
+        &src,
+        concat!(
+            include_str!("../../../examples/streams.stl"),
+            "
+fn erased(a:&[i32],b:&[i32],n:usize)->i32{prefix(a,b,n)-prefix(b,a,n)}
+fn trimmed(a:&[i32],b:&[i32])->i32{pipeline(a,b) - cross(a,b)*2}
+fn exact(a:&[i32],b:&[i32])->i32{prefix(a,b,17)+prefix(b,a,17)}
+fn squared(a:&[i32])->i32{cross(a,a)}
+fn reverse(a:&[i32],b:&[i32])->i32{features(b,a)}
+fn band(a:&[i32],b:&[i32])->i32{minimum(a,b)-maximum(a,b)}
+fn opposite(a:&[i32],b:&[i32])->i32{energy(a)-cross(a,b)}
+fn strength(a:&[i32],b:&[i32])->i32{weighted(a,b)*2147483647}
+fn across(a:&[i32],b:&[i32],c:&[i32])->i32{cross(a,b)+cross(a,c)}
+fn drop_second(a:&[i32],b:&[i32])->i32{let ignored=cross(a,b);energy(a)}
+"
+        ),
+    )
+    .unwrap();
+    let profile = temp.join("streams.pgo");
+    fs::write(
+        &profile,
+        "steel-pgo-v1\npipeline 32 100\ncancelled 32 100\nweighted 32 100\nerased 32 100\n",
+    )
+    .unwrap();
+    for (cpu, hot) in [("generic", false), ("native", false), ("native", true)] {
+        let name = format!("{cpu}-{hot}");
+        let obj = temp.join(&format!("{name}.o"));
+        let exe = temp.join(&format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let mut build = cli();
+        build
+            .args(["build", "-O3", "--emit=obj", "--cpu", cpu])
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj);
+        if hot {
+            build.arg("--profile-use").arg(&profile);
+        }
+        successful(&mut build);
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        successful(
+            Command::new(rustc)
+                .arg("--edition=2024")
+                .arg(fixture("streams.rs"))
+                .arg("-C")
+                .arg(format!("link-arg={}", obj.display()))
+                .arg("-o")
+                .arg(&exe),
+        );
+        successful(&mut Command::new(&exe));
+        for case in [
+            "cancelled",
+            "trimmed",
+            "unused",
+            "stages",
+            "reverse",
+            "count",
+            "wide",
+            "third",
+        ] {
+            let status = Command::new(&exe)
+                .arg(case)
+                .current_dir(&temp.0)
+                .status()
+                .unwrap();
+            #[cfg(windows)]
+            assert_eq!(status.code(), Some(0xc000001du32 as i32), "{name} {case}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                assert!(matches!(status.signal(), Some(4 | 5)), "{name} {case}");
+            }
+        }
+    }
+}
+
 // Call the actual exported leaves. Calling them from a Steel main would
 // also allow the inliner or the module selector to eliminate the calls.
 #[cfg(all(

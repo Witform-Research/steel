@@ -84,7 +84,8 @@ enum Action {
     Scalar(Id),
     Vector {
         term: Id,
-        subtract: bool,
+        // initial + weight * sum(term), wrapping at every operation.
+        weight: i32,
     },
     Periodic {
         term: Id,
@@ -164,7 +165,8 @@ struct Analysis<'a> {
     header: Option<BlockId>,
     index_pos: usize,
     acc_pos: usize,
-    carried: Option<(usize, Sym)>,
+    carried: Vec<(usize, Sym)>,
+    domain: Option<Limit>,
     checked: Vec<usize>,
     period: usize,
     steps: usize,
@@ -180,6 +182,18 @@ impl Analysis<'_> {
         Some(())
     }
     fn node(&mut self, n: Node) -> Option<Sym> {
+        // Canonicalize products of checked reads after slice substitution.
+        // Reversed arguments can identify the same per-element product.
+        let n = match n {
+            Node::Binary(Op::Multiply, x, y)
+                if x > y
+                    && matches!(self.nodes[x], Node::Read(_))
+                    && matches!(self.nodes[y], Node::Read(_)) =>
+            {
+                Node::Binary(Op::Multiply, y, x)
+            }
+            _ => n,
+        };
         if let Some(i) = self.nodes.iter().position(|v| *v == n) {
             return Some(Sym::Expr(i));
         }
@@ -491,10 +505,10 @@ impl Analysis<'_> {
                         if self.get(*arguments.get(self.index_pos)?)? != Next {
                             return None;
                         }
-                        if let Some((i, expected)) = self.carried
-                            && self.get(*arguments.get(i)?)? != expected
-                        {
-                            return None;
+                        for &(i, expected) in &self.carried {
+                            if self.get(*arguments.get(i)?)? != expected {
+                                return None;
+                            }
                         }
                         let Expr(x) = self.get(*arguments.get(self.acc_pos)?)? else {
                             return None;
@@ -571,7 +585,8 @@ fn setup(f: &MirFunction) -> Option<Analysis<'_>> {
         header: None,
         index_pos: 0,
         acc_pos: 1,
-        carried: None,
+        carried: vec![],
+        domain: None,
         checked: vec![],
         period: 1,
         steps: 384,
@@ -709,7 +724,10 @@ fn analyze(f: &MirFunction) -> Option<Plan> {
                 && a.period == 1
                 && !a.nodes.iter().any(|n| matches!(n, Node::Cycle(_)))
             {
-                action = Some(Action::Vector { term: r, subtract });
+                action = Some(Action::Vector {
+                    term: r,
+                    weight: if subtract { -1 } else { 1 },
+                });
             } else if a.checked.is_empty() && a.period > 1 {
                 action = Some(Action::Periodic {
                     term: r,

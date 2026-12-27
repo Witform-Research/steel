@@ -145,7 +145,7 @@ impl Emitter<'_, '_> {
             Limit::Arg(i) => *self.args.get(i).ok_or_else(|| self.bad())?,
             Limit::Len(i) => self.b.ins().load(I64, MemFlagsData::new(), self.args[i], 8),
         };
-        if let Action::Vector { term, subtract } = self.plan.action {
+        if let Action::Vector { term, weight } = self.plan.action {
             // Every indexed slice is read unconditionally in the scalar body.
             // There are no intervening writes, calls or other trapping operations.
             for &i in &self.plan.checked {
@@ -158,10 +158,24 @@ impl Emitter<'_, '_> {
                         TrapCode::user(1).unwrap_or(TrapCode::INTEGER_OVERFLOW),
                     );
                 }
-                let base = self.b.ins().load(I64, MemFlagsData::new(), descriptor, 0);
+            }
+            if weight == 0 {
+                return Ok(init);
+            }
+            for i in self.plan.data_inputs(term) {
+                let base = self.b.ins().load(I64, MemFlagsData::new(), self.args[i], 0);
                 self.data.insert(i, base);
             }
-            return self.vector(n, init, term, subtract);
+            let sum = self.vector(n, term)?;
+            return Ok(match weight {
+                1 => self.b.ins().iadd(init, sum),
+                -1 => self.b.ins().isub(init, sum),
+                _ => {
+                    let factor = self.b.ins().iconst(I32, weight as i64);
+                    let scaled = self.b.ins().imul(sum, factor);
+                    self.b.ins().iadd(init, scaled)
+                }
+            });
         }
         let period = self.b.ins().iconst(I64, self.plan.period as i64);
         let q = self.b.ins().udiv(n, period);
@@ -187,7 +201,7 @@ impl Emitter<'_, '_> {
         }
     }
 
-    fn vector(&mut self, n: Value, init: Value, term: Id, subtract: bool) -> EmitResult<Value> {
+    fn vector(&mut self, n: Value, term: Id) -> EmitResult<Value> {
         let zero = self.b.ins().iconst(I32, 0);
         let empty = self.b.ins().splat(I32X4, zero);
         let mut index = self.b.ins().iconst(I64, 0);
@@ -254,12 +268,7 @@ impl Emitter<'_, '_> {
             let words = self.b.ins().bitcast(I32X4, le, other);
             total = self.b.ins().iadd(total, words);
         }
-        let vector_sum = self.b.ins().extractlane(total, 0);
-        let acc = if subtract {
-            self.b.ins().isub(init, vector_sum)
-        } else {
-            self.b.ins().iadd(init, vector_sum)
-        };
+        let acc = self.b.ins().extractlane(total, 0);
         let tail = self.b.create_block();
         let done = self.b.create_block();
         let i = self.b.append_block_param(tail, I64);
@@ -278,11 +287,7 @@ impl Emitter<'_, '_> {
                 ..Inputs::default()
             },
         )?;
-        let out = if subtract {
-            self.b.ins().isub(x, v)
-        } else {
-            self.b.ins().iadd(x, v)
-        };
+        let out = self.b.ins().iadd(x, v);
         let next = self.b.ins().iadd_imm_u(i, 1);
         let more = self.b.ins().icmp(IntCC::UnsignedLessThan, next, n);
         self.b
