@@ -10,6 +10,8 @@ impl From<&[i32]> for View {
 }
 
 unsafe extern "C" {
+    fn contrast(a: &View, b: &View) -> i32;
+    fn biased(a: &View, b: &View, k: i32) -> i32;
     fn pipeline(a: &View, b: &View) -> i32;
     fn features(a: &View, b: &View) -> i32;
     fn minimum(a: &View, b: &View) -> i32;
@@ -33,7 +35,9 @@ unsafe extern "C" {
 fn check(xs: &[i32], ys: &[i32]) {
     let (a, b) = (View::from(xs), View::from(ys));
     let (mut energy, mut dot, mut lo, mut hi) = (W(3), W(5), W(0), W(0));
+    let mut delta = W(9);
     for (&x, &y) in xs.iter().zip(ys) {
+        delta += W(x) - W(y);
         energy += W(x) * W(x);
         dot += W(x) * W(y);
         lo += W(x.min(y));
@@ -45,6 +49,13 @@ fn check(xs: &[i32], ys: &[i32]) {
     let weighted_ref = W(3) * dot - W(2) * prefix;
     // The backing slices are live and immutable throughout these calls.
     unsafe {
+        assert_eq!(W(contrast(&a, &b)), delta);
+        for k in [7, i32::MAX] {
+            assert_eq!(
+                W(biased(&a, &b, k)),
+                dot - W(5) + W(k) * W(xs.len() as i32 + 1)
+            );
+        }
         assert_eq!(W(pipeline(&a, &b)), features_ref + features_ref - energy);
         assert_eq!(W(stages(&a, &b)), energy + dot + dot);
         assert_eq!(W(features(&a, &b)), features_ref);
@@ -92,6 +103,8 @@ fn main() {
             match case.as_str() {
                 "cancelled" => cancelled(&a, &short),
                 "trimmed" => trimmed(&a, &short),
+                "contrast" => contrast(&a, &short),
+                "biased" => biased(&a, &short, 7),
                 "unused" => drop_second(&a, &short),
                 "stages" => stages(&a, &short),
                 "reverse" => reverse(&short, &a),

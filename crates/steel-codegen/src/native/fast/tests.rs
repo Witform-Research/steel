@@ -28,6 +28,33 @@ fn by_name<'a>(p: &'a MirProgram, names: &Interner, name: &str) -> &'a MirFuncti
     any(windows, target_os = "linux")
 ))]
 #[test]
+fn shared_affine_values_lower_to_wrapping_address_arithmetic() {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic as M};
+    let (p, names) = named_program(include_str!("../../../../../examples/scalars.stl"));
+    let ops = |name: &str| {
+        let f = by_name(&p, &names, name);
+        let code = analyze(f).unwrap().leaf(false, f.span).unwrap().unwrap();
+        Decoder::new(64, &code, DecoderOptions::NONE)
+            .into_iter()
+            .map(|i| i.mnemonic())
+            .collect::<Vec<_>>()
+    };
+    for name in ["stride", "shared"] {
+        assert_eq!(ops(name), [M::Lea, M::Ret]);
+    }
+    assert_eq!(
+        ops("rank"),
+        [M::Lea, M::Lea, M::Sub, M::Cmovge, M::Sub, M::Ret]
+    );
+    assert_eq!(ops("wrap_scale"), [M::Mov, M::Ret]);
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
 fn inlined_arithmetic_and_extrema_keep_wrapping_values_in_registers() {
     use iced_x86::{Decoder, DecoderOptions, Mnemonic as M};
     let mut p = program(concat!(
@@ -516,6 +543,7 @@ fn fused_stream_kernels_remove_calls_and_keep_the_guard_on_zero_weight() {
     for i in ["pipeline", "features", "stages"] {
         let ins = ops(i);
         assert!(!ins.contains(&M::Call));
+        assert!(ins.contains(&M::Vpandn));
         let start = ins.iter().position(|&m| m == M::Vmovdqu).unwrap();
         assert!(ins.iter().position(|&m| m == M::Ja).unwrap() < start);
         let lane = &ins[start..ins.iter().position(|&m| m == M::Jb).unwrap()];
@@ -698,6 +726,70 @@ fn paired_sum_batches_touch_exactly_their_eight_vectors() {
     }
     assert_eq!(ins[end - 1].mnemonic(), M::Sub);
     assert_eq!(ins[end - 1].immediate8(), 2);
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn paired_and_biased_sums_mask_only_the_last_checked_vector() {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic as M, Register};
+    let p = program(
+        "
+        fn delta(a:&[i32],b:&[i32])->i32{
+            let mut i:usize=0; let mut s=9;
+            while i<a.len(){s=s+(a[i]-b[i]);i=i+1;} s
+        }
+        fn biased(a:&[i32],b:&[i32],k:i32)->i32{
+            let mut i:usize=0; let mut s=k;
+            while i<a.len(){s=s+(a[i]*b[i]+k);i=i+1;} s
+        }",
+    );
+    for f in &p.functions {
+        let code = analyze(f).unwrap().leaf(true, f.span).unwrap().unwrap();
+        let ins: Vec<_> = Decoder::new(64, &code, DecoderOptions::NONE)
+            .into_iter()
+            .take_while(|i| i.mnemonic() != M::Ret)
+            .collect();
+        let mask = ins.iter().position(|i| i.mnemonic() == M::Vpandn).unwrap();
+        let guard = ins.iter().position(|i| i.mnemonic() == M::Ja).unwrap();
+        if f.parameters.len() == 2 {
+            let reads: Vec<_> = ins[..mask]
+                .iter()
+                .filter(|i| i.memory_index() == Register::R8)
+                .collect();
+            assert_eq!(reads.len(), 2);
+            assert_eq!(reads[0].mnemonic(), M::Vpaddd);
+            assert_eq!(reads[1].mnemonic(), M::Vpsubd);
+            for load in reads {
+                assert_eq!(load.memory_index_scale(), 4);
+                assert_eq!(load.memory_displacement64() as i64, -32);
+            }
+        } else {
+            let end = ins[..mask]
+                .iter()
+                .position(|i| {
+                    i.mnemonic() == M::Lea
+                        && i.op0_register() == Register::R9
+                        && i.memory_base() == Register::R8
+                        && i.memory_displacement64() as i64 == -8
+                })
+                .unwrap();
+            assert!(guard < end);
+            let suffix = &ins[end + 1..mask];
+            assert_eq!(suffix[0].mnemonic(), M::Vmovdqu);
+            assert_eq!(suffix[1].mnemonic(), M::Vmovdqu);
+            for load in &suffix[..2] {
+                assert_eq!(load.memory_index(), Register::R9);
+                assert_eq!(load.memory_index_scale(), 4);
+                assert_eq!(load.memory_displacement64(), 0);
+            }
+            assert_eq!(suffix[2].mnemonic(), M::Vpmulld);
+            assert_eq!(suffix[3].mnemonic(), M::Vpaddd);
+        }
+    }
 }
 
 #[cfg(all(

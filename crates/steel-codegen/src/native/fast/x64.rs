@@ -4,6 +4,7 @@
 use super::{Action, Id, Limit, Node, Op, Plan};
 use iced_x86::{IcedError, code_asm::*};
 
+mod linear;
 mod mixed;
 mod periodic;
 mod vector;
@@ -111,36 +112,22 @@ fn difference_select(
     let (wide_x, wide_y) = (INPUT[*i], INPUT[*j]);
     // Recognize x - k*y and a*x + b*y in either arm. The latter must
     // fit two address calculations, including the factored-out suffix.
-    let scale = |id: Id, arg: Id| match p.nodes[id] {
-        _ if id == arg => Some(1),
-        Node::Binary(Op::Multiply, u, v) if u == arg || v == arg => {
-            if let Node::Const(k) = p.nodes[if u == arg { v } else { u }] {
-                Some(k)
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let (Some(yes), Some(no)) = (linear::Form::collect(p, yes), linear::Form::collect(p, no))
+    else {
+        return Ok(false);
     };
-    for (diff, other, when_true) in [(yes, no, true), (no, yes, false)] {
-        let Node::Binary(Op::Subtract, left, right) = p.nodes[diff] else {
+    for (diff, other, when_true) in [(&yes, &no, true), (&no, &yes, false)] {
+        let Some((1, k @ (-1 | -2))) = diff.pair(*i, *j) else {
             continue;
         };
-        if left != l {
+        if diff.bias != 0 {
             continue;
         }
-        let Some(k @ (1 | 2)) = scale(right, r) else {
+        let k = -k;
+        let Some((sx, sy)) = other.pair(*i, *j) else {
             continue;
         };
-        let Node::Binary(Op::Add, u, v) = p.nodes[other] else {
-            continue;
-        };
-        let Some((sx, sy)) = scale(u, l)
-            .zip(scale(v, r))
-            .or_else(|| scale(v, l).zip(scale(u, r)))
-        else {
-            continue;
-        };
+        let bias = other.bias;
         let sy = sy.wrapping_add(k - 1);
         // x + s*(x + t*y) also covers coefficients s*t > 8.
         // Build the sum of distinct arguments first when possible.
@@ -156,12 +143,12 @@ fn difference_select(
         };
         if let Some(t) = inner {
             a.lea(eax, ptr(wide_x + wide_y * t))?;
-            a.lea(eax, ptr(wide_x + rax * scale_x))?;
+            a.lea(eax, ptr(wide_x + rax * scale_x + bias))?;
         } else if sx == 1 {
-            a.lea(eax, ptr(wide_x + wide_y * sy))?;
+            a.lea(eax, ptr(wide_x + wide_y * sy + bias))?;
         } else {
             a.lea(eax, ptr(wide_x + wide_x * (sx - 1)))?;
-            a.lea(eax, ptr(rax + wide_y * sy))?;
+            a.lea(eax, ptr(rax + wide_y * sy + bias))?;
         }
         a.sub(x, y)?;
         cmov(a, eax, x)?;
@@ -209,30 +196,10 @@ fn expression(
         Node::Const(n) => a.mov(out, n)?,
         Node::Arg(i) if i < INT.len() => a.mov(out, INT[i])?,
         Node::Binary(op @ (Op::Add | Op::Subtract | Op::Multiply), l, r) => {
-            if let Node::Arg(i) = p.nodes[l]
-                && i < WIDE.len()
+            if let Some(form) = linear::Form::collect(p, id)
+                && form.emit(a, out)?
             {
-                match (op, &p.nodes[r]) {
-                    (Op::Add, Node::Arg(j)) if *j < WIDE.len() => {
-                        a.lea(out, ptr(WIDE[i] + WIDE[*j]))?;
-                        return Ok(true);
-                    }
-                    (Op::Add, Node::Const(n)) => {
-                        a.lea(out, ptr(WIDE[i] + *n))?;
-                        return Ok(true);
-                    }
-                    (Op::Multiply, Node::Const(scale)) => {
-                        match *scale {
-                            2 | 3 | 5 | 9 => {
-                                let factor = if *scale == 2 { 1 } else { *scale - 1 };
-                                a.lea(out, ptr(WIDE[i] + WIDE[i] * factor))?;
-                            }
-                            n => a.imul_3(out, INT[i], n)?,
-                        }
-                        return Ok(true);
-                    }
-                    _ => {}
-                }
+                return Ok(true);
             }
             if !expression(
                 a,

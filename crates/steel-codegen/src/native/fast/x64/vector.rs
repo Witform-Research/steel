@@ -8,6 +8,7 @@ use super::*;
 enum Term {
     Read,
     Product(AsmRegister64),
+    Pair(Op, AsmRegister64),
     Positive,
     Negative,
 }
@@ -20,6 +21,9 @@ fn classify(p: &Plan, id: Id) -> Option<(usize, Term)> {
     match p.nodes[id] {
         Node::Read(_) => Some((read(id)?, Term::Read)),
         Node::Binary(Op::Multiply, l, r) => Some((read(l)?, Term::Product(INPUT[read(r)?]))),
+        Node::Binary(op @ (Op::Add | Op::Subtract), l, r) if l != r => {
+            Some((read(l)?, Term::Pair(op, INPUT[read(r)?])))
+        }
         Node::Select(c, t, f) => {
             let Node::Binary(op, l, r) = p.nodes[c] else {
                 return None;
@@ -82,6 +86,16 @@ impl Term {
         let src = address(base);
         match self {
             Self::Read => return a.vpaddd(sum, sum, src),
+            Self::Pair(op, other) => {
+                // Preserve modular arithmetic, folding both inputs into
+                // the accumulator without an intermediate vector.
+                a.vpaddd(sum, sum, src)?;
+                return if op == Op::Add {
+                    a.vpaddd(sum, sum, address(other))
+                } else {
+                    a.vpsubd(sum, sum, address(other))
+                };
+            }
             Self::Product(other) => {
                 a.vmovdqu(ymm4, src)?;
                 if other == base {
@@ -274,9 +288,11 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, weight: i32) -> Enco
     a.vpand(ymm0, ymm0, ymm4)?;
     // Consume only the counted prefix. Move each distinct stream once.
     a.lea(base, ptr(base + r9 * 4))?;
-    if let Term::Product(other) = term
-        && other != base
-    {
+    let second = match term {
+        Term::Product(other) | Term::Pair(_, other) if other != base => Some(other),
+        _ => None,
+    };
+    if let Some(other) = second {
         a.lea(other, ptr(other + r9 * 4))?;
     }
     a.sub(r8, r9)?;
@@ -292,11 +308,9 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, weight: i32) -> Enco
     for sum in [ymm1, ymm2, ymm3] {
         a.vpxor(sum, sum, sum)?;
     }
-    let second = match term {
-        Term::Product(other) if other != base => Some(other),
-        _ => None,
-    };
-    if let Some(other) = second {
+    if let Term::Product(other) = term
+        && other != base
+    {
         // For small working sets avoid dispatching on overlap.
         let mut general = a.create_label();
         a.cmp(r10, 128)?;
@@ -318,7 +332,9 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, weight: i32) -> Enco
         // Keep both cursors absolute. Each pair of independent products
         // uses simple base + displacement addressing on both streams.
         let sums = [ymm0, ymm1, ymm2, ymm3];
-        if let Some(other) = second {
+        if let Term::Product(other) = term
+            && other != base
+        {
             for j in 0..4 {
                 let d = 64 * j - 128;
                 a.vmovdqu(ymm4, ymmword_ptr(base + d))?;
@@ -333,11 +349,13 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, weight: i32) -> Enco
                 a.vpaddd(lo, lo, ymm4)?;
                 a.vpaddd(hi, hi, ymm5)?;
             }
-            a.add(other, 256)?;
         } else {
             for (j, sum) in sums.into_iter().cycle().take(8).enumerate() {
                 term.accumulate(a, base, Address::Fixed(32 * j as i32 - 128), sum)?;
             }
+        }
+        if let Some(other) = second {
+            a.add(other, 256)?;
         }
         a.add(base, 256)
     };
@@ -412,6 +430,15 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, weight: i32) -> Enco
         let src = dword_ptr(base + r9 * 4 + 4 * k);
         match term {
             Term::Read => a.add(eax, src)?,
+            Term::Pair(op, other) => {
+                a.add(eax, src)?;
+                let rhs = dword_ptr(other + r9 * 4 + 4 * k);
+                if op == Op::Add {
+                    a.add(eax, rhs)?;
+                } else {
+                    a.sub(eax, rhs)?;
+                }
+            }
             Term::Product(other) => {
                 a.mov(r11d, src)?;
                 if base == other {

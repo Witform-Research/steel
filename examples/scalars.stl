@@ -1,0 +1,18 @@
+fn stride(x: i32, y: i32) -> i32 {
+    (x * 3 + y * 8 + 17) - x * 2
+}
+
+fn shared(x: i32, y: i32) -> i32 {
+    let base = x + y;
+    let both = base + base;
+    both - x + 2 * y - 19
+}
+
+fn rank(x: i32, y: i32) -> i32 {
+    if x < y { x + x + x + y + 17 } else { x - y - y }
+}
+
+fn wrap_scale(x: i32, y: i32) -> i32 {
+    let half = x * 2147483647 + x;
+    half + y + half
+}

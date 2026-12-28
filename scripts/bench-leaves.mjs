@@ -12,7 +12,10 @@ const inputs = process.argv.slice(2);
 const compilers = inputs.length ? inputs.map(s => resolve(s)) : [repo('target/release/stl' + exe)];
 const labels = compilers.map((_, i) => 'v' + i);
 const all = [...labels, 'rust'];
-const source = ['examples/simd.stl', 'examples/small.stl'].map(s => readFileSync(repo(s), 'utf8')).join('\n') + `
+// The composed scalar examples use the same source for Steel and Rust.
+const scalars = readFileSync(repo('examples/scalars.stl'), 'utf8');
+const names = ['stride','shared','rank','wrap_scale'];
+const source = scalars + '\n' + ['examples/simd.stl', 'examples/small.stl'].map(s => readFileSync(repo(s), 'utf8')).join('\n') + `
 fn cycle4(seed:i32, n:usize)->i32 {
     let a = [seed, seed+1, seed-1, seed+2];
     let mut i:usize = 0;
@@ -31,7 +34,7 @@ fn ${p}_pair(x:i32,y:i32)->i32 {
 }
 `;
 const abi = `#[repr(C)] pub struct View(*const i32, usize);`;
-const rust = abi + `
+const rust = abi + scalars.replaceAll('fn ', '#[unsafe(no_mangle)] pub extern "C" fn rust_') + `
 #[unsafe(no_mangle)] pub extern "C" fn rust_sum(v:&View)->i32 {
     // Every descriptor is constructed from a live immutable slice below.
     unsafe {std::slice::from_raw_parts(v.0,v.1)}.iter().copied().sum()
@@ -68,6 +71,7 @@ unsafe extern "C" {
     fn ${p}_score(x:i32,y:i32)->i32;
     fn ${p}_capped(x:i32,y:i32,z:i32)->i32;
     fn ${p}_bounded(x:i32,y:i32,z:i32)->i32;
+    ${names.map(k => 'fn '+p+'_'+k+'(x:i32,y:i32)->i32;').join('\n    ')}
     fn ${p}_pair(x:i32,y:i32)->i32;
     fn ${p}_cycle4(x:i32,n:usize)->i32;`).join('\n')}
 }
@@ -80,6 +84,9 @@ const SMALLER:[unsafe extern "C" fn(i32,i32)->i32;N]=[${all.map(p => p+'_smaller
 const SCORE:[unsafe extern "C" fn(i32,i32)->i32;N]=[${all.map(p => p+'_score')}];
 const CAPPED:[unsafe extern "C" fn(i32,i32,i32)->i32;N]=[${all.map(p => p+'_capped')}];
 const BOUNDED:[unsafe extern "C" fn(i32,i32,i32)->i32;N]=[${all.map(p => p+'_bounded')}];
+const AFFINE: [(&str, [unsafe extern "C" fn(i32,i32)->i32;N]); ${names.length}] = [
+    ${names.map(k => '("'+k+'",['+all.map(p => p+'_'+k)+'])').join(',\n    ')}
+];
 const PAIR:[unsafe extern "C" fn(i32,i32)->i32;N]=[${all.map(p => p+'_pair')}];
 const CYCLE:[unsafe extern "C" fn(i32,usize)->i32;N]=[${all.map(p => p+'_cycle4')}];
 
@@ -163,6 +170,10 @@ fn main() {
         let z=x.rotate_left(13);
         for f in CAPPED {assert_eq!(unsafe{f(x,y,z)},x.wrapping_add(y).min(z));}
         for f in BOUNDED {assert_eq!(unsafe{f(x,y,z)},(if x<y{x*3+y}else{x-y*2}).min(z));}
+        for (_,ops) in AFFINE {
+            let expected = unsafe{ops[N-1](x,y)};
+            for f in ops {assert_eq!(unsafe{f(x,y)},expected);}
+        }
         for f in PAIR {assert_eq!(unsafe{f(x,y)},x.wrapping_add(y));}
         for f in CYCLE {let n=state as usize; assert_eq!(unsafe{f(x,n)},x*(n as i32)+2*((n/4) as i32)+i32::from(n%4==2));}
     }
@@ -177,6 +188,9 @@ fn main() {
     bench("smaller(add(x,y),z)",CAPPED,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)),i.rotate_left(13))});
     bench("smaller(score(x,y),z)",BOUNDED,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)),i.rotate_left(13))});
     bench("add(min,max)",PAIR,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)))});
+    for (name,ops) in AFFINE {
+        bench(name,ops,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)))});
+    }
     bench("score varying",SCORE,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)))});
 }
 `;

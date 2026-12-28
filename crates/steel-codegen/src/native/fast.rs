@@ -17,6 +17,42 @@ mod tests;
 mod x64;
 
 type Id = usize;
+const MAX_NODES: usize = 96;
+
+// Push coefficients through wrapping i32 arithmetic once, backwards in
+// definition order. Each shared value receives all uses before its turn.
+// Nonlinear terms stay opaque. Checked inputs are tracked independently.
+fn linear_weights(nodes: &[Node], root: Id) -> Option<[i32; MAX_NODES]> {
+    let nodes = nodes.get(..=root)?;
+    let mut weights = [0i32; MAX_NODES];
+    *weights.get_mut(root)? = 1;
+    for id in (0..=root).rev() {
+        let w = weights[id];
+        if w == 0 {
+            continue;
+        }
+        match nodes[id] {
+            Node::Binary(op @ (Op::Add | Op::Subtract), x, y) => {
+                weights[x] = weights[x].wrapping_add(w);
+                let delta = if op == Op::Add { w } else { w.wrapping_neg() };
+                weights[y] = weights[y].wrapping_add(delta);
+            }
+            Node::Binary(Op::Multiply, x, y) => {
+                let (v, k) = match (&nodes[x], &nodes[y]) {
+                    (Node::Const(k), _) => (y, *k),
+                    (_, Node::Const(k)) => (x, *k),
+                    _ => continue,
+                };
+                weights[v] = weights[v].wrapping_add(w.wrapping_mul(k));
+            }
+            Node::Const(0) => {}
+            _ => continue,
+        }
+        weights[id] = 0;
+    }
+    Some(weights)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Limit {
     Arg(usize),
@@ -197,7 +233,7 @@ impl Analysis<'_> {
         if let Some(i) = self.nodes.iter().position(|v| *v == n) {
             return Some(Sym::Expr(i));
         }
-        if self.nodes.len() >= 96 {
+        if self.nodes.len() >= MAX_NODES {
             return None;
         }
         let i = self.nodes.len();

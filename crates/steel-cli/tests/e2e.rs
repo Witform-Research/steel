@@ -1598,6 +1598,16 @@ fn band(a:&[i32],b:&[i32])->i32{minimum(a,b)-maximum(a,b)}
 fn opposite(a:&[i32],b:&[i32])->i32{energy(a)-cross(a,b)}
 fn strength(a:&[i32],b:&[i32])->i32{weighted(a,b)*2147483647}
 fn across(a:&[i32],b:&[i32],c:&[i32])->i32{cross(a,b)+cross(a,c)}
+fn contrast(a:&[i32],b:&[i32])->i32{
+    let mut i:usize=0; let mut s=9;
+    while i<a.len(){s=s+(a[i]-b[i]);i=i+1;}
+    s
+}
+fn biased(a:&[i32],b:&[i32],k:i32)->i32{
+    let mut i:usize=0; let mut s=k;
+    while i<a.len(){s=s+(a[i]*b[i]+k);i=i+1;}
+    s
+}
 fn drop_second(a:&[i32],b:&[i32])->i32{let ignored=cross(a,b);energy(a)}
 "
         ),
@@ -1606,7 +1616,7 @@ fn drop_second(a:&[i32],b:&[i32])->i32{let ignored=cross(a,b);energy(a)}
     let profile = temp.join("streams.pgo");
     fs::write(
         &profile,
-        "steel-pgo-v1\npipeline 32 100\ncancelled 32 100\nweighted 32 100\nerased 32 100\n",
+        "steel-pgo-v1\npipeline 32 100\ncancelled 32 100\nweighted 32 100\nerased 32 100\ncontrast 32 100\nbiased 32 100\n",
     )
     .unwrap();
     for (cpu, hot) in [("generic", false), ("native", false), ("native", true)] {
@@ -1638,6 +1648,8 @@ fn drop_second(a:&[i32],b:&[i32])->i32{let ignored=cross(a,b);energy(a)}
             "cancelled",
             "trimmed",
             "unused",
+            "contrast",
+            "biased",
             "stages",
             "reverse",
             "count",
@@ -1675,6 +1687,14 @@ fn native_leaves_keep_signed_flags_full_width_counts_and_slice_edges() {
     let exe = temp.join(&format!("arithmetic{}", std::env::consts::EXE_SUFFIX));
     let mut src = include_str!("../../../examples/small.stl").to_owned();
     src.push_str(include_str!("../../../examples/simd.stl"));
+    src.push_str(include_str!("../../../examples/scalars.stl"));
+    src.push_str(
+        "
+        fn live_arm(x:i32,y:i32,z:i32)->i32{if x<y{x+x+x+y+z}else{x-y-y}}
+        fn pitch(x:i32)->i32{(x+x)*4-37}
+        fn flip(x:i32)->i32{37-x}
+    ",
+    );
     // Reversed parameters put the polynomial input in EDX on Windows.
     for (scale, op) in [(1, "+"), (2, "-"), (4, "+"), (8, "-")] {
         src.push_str(&format!(

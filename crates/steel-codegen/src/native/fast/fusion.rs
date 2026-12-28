@@ -96,7 +96,7 @@ impl Plan {
             && let Some((second, p, q)) = extremum(&self.nodes, r)
             && first != second
             && ((x, y) == (p, q) || (x, y) == (q, p))
-            && self.nodes.len() < 96
+            && self.nodes.len() < MAX_NODES
         {
             *term = self.nodes.len();
             self.nodes.push(Node::Binary(Op::Add, x, y));
@@ -126,7 +126,7 @@ impl Plan {
         } else {
             return;
         };
-        if self.nodes.len() + 2 + usize::from(d1) + usize::from(d2) > 96 {
+        if self.nodes.len() + 2 + usize::from(d1) + usize::from(d2) > MAX_NODES {
             return;
         }
         let mut push = |op, x, y| {
@@ -338,36 +338,8 @@ impl Analysis<'_> {
         self.instruction(inst, entry)
     }
 
-    // Propagate coefficients once in reverse definition order. Each live
-    // node is visited once even for deeply shared subexpressions. Only
-    // distribute through linear operations on wrapping i32 values.
     fn collect_terms(&mut self, root: Id) -> Option<(Id, i32)> {
-        let mut weights = vec![0i32; self.nodes.len()];
-        weights[root] = 1;
-        for id in (0..=root).rev() {
-            let w = weights[id];
-            if w == 0 {
-                continue;
-            }
-            match self.nodes[id] {
-                Node::Binary(op @ (Op::Add | Op::Subtract), x, y) => {
-                    weights[x] = weights[x].wrapping_add(w);
-                    let delta = if op == Op::Add { w } else { w.wrapping_neg() };
-                    weights[y] = weights[y].wrapping_add(delta);
-                }
-                Node::Binary(Op::Multiply, x, y) => {
-                    let (v, k) = match (&self.nodes[x], &self.nodes[y]) {
-                        (Node::Const(k), _) => (y, *k),
-                        (_, Node::Const(k)) => (x, *k),
-                        _ => continue,
-                    };
-                    weights[v] = weights[v].wrapping_add(w.wrapping_mul(k));
-                }
-                Node::Const(0) => {}
-                _ => continue,
-            }
-            weights[id] = 0;
-        }
+        let weights = linear_weights(&self.nodes, root)?;
         let mut terms = weights
             .into_iter()
             .enumerate()

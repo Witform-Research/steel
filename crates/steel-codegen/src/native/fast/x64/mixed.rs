@@ -1,6 +1,6 @@
 //! AVX2 for independent integer expression trees. Schedule the shared DAG
-//! once, then reuse it for pairs of vectors, one final vector and scalar
-//! loads. Never widen a tail load or issue a speculative slice read.
+//! once, then reuse it for full vectors, a masked in-bounds suffix, and
+//! scalar inputs shorter than one vector.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -202,6 +202,8 @@ impl Kernel {
     pub(super) fn emit(&self, a: &mut CodeAssembler, weight: i32, hot: Option<i32>) -> Encoded<()> {
         let mut pair = a.create_label();
         let mut single = a.create_label();
+        let mut partial = a.create_label();
+        let mut lanes = a.create_label();
         let mut reduce = a.create_label();
         let mut tail = a.create_label();
         let mut done = a.create_label();
@@ -216,42 +218,62 @@ impl Kernel {
                 self.evaluate(a, 32 * i, false)?;
                 a.vpaddd(ymm0, ymm0, self.output.wide())?;
             }
-            a.mov(r9d, n)?;
             a.jmp(reduce)?;
             a.set_label(&mut general)?;
         }
         a.mov(r10, r8)?;
         a.and(r10, -16)?;
         a.je(single)?;
-        let emit_pair = |a: &mut CodeAssembler| -> Encoded<()> {
-            self.evaluate(a, 0, false)?;
+        let emit_pair = |a: &mut CodeAssembler, disp: i32| -> Encoded<()> {
+            self.evaluate(a, disp, false)?;
             a.vpaddd(ymm0, ymm0, self.output.wide())?;
-            self.evaluate(a, 32, false)?;
-            a.vpaddd(ymm1, ymm1, self.output.wide())?;
-            a.add(r9, 16)
+            self.evaluate(a, disp + 32, false)?;
+            a.vpaddd(ymm1, ymm1, self.output.wide())
         };
-        // Unroll small schedules only. The odd entry consumes exactly
-        // one pair, then every backedge consumes two more pairs.
+        // r9 is the exclusive end of the current batch. For an odd
+        // number of pairs, enter halfway with r9 = 16. The main loop
+        // advances the index just once for all four vectors.
         if self.steps.len() <= 8 {
             let mut half = a.create_label();
-            a.test(r10b, 16)?;
+            a.mov(r9d, r10d)?;
+            a.and(r9d, 16)?;
             a.jne(half)?;
             a.set_label(&mut pair)?;
-            emit_pair(a)?;
+            a.add(r9, 32)?;
+            emit_pair(a, -128)?;
             a.set_label(&mut half)?;
         } else {
             a.set_label(&mut pair)?;
+            a.add(r9, 16)?;
         }
-        emit_pair(a)?;
+        emit_pair(a, -64)?;
         a.cmp(r9, r10)?;
         a.jb(pair)?;
         a.vpaddd(ymm0, ymm0, ymm1)?;
         a.set_label(&mut single)?;
         a.test(r8b, 8)?;
-        a.je(reduce)?;
+        a.je(partial)?;
         self.evaluate(a, 0, false)?;
         a.vpaddd(ymm0, ymm0, self.output.wide())?;
         a.add(r9, 8)?;
+        a.set_label(&mut partial)?;
+        a.cmp(r9, r8)?;
+        a.je(reduce)?;
+        // No whole vector means n < 8. Only the low scalar lane counts.
+        a.test(r9, r9)?;
+        a.je(tail)?;
+        // Reload [n-8,n) in every stream and drop the 8-(n-r9)
+        // previously counted lanes *after* evaluating the expression.
+        // Masking inputs instead would retain biases from constants.
+        a.sub(r9d, r8d)?;
+        a.lea(r10d, ptr(r9 + 8))?;
+        a.lea(r9, ptr(r8 - 8))?;
+        self.evaluate(a, 0, false)?;
+        a.vmovd(xmm1, r10d)?;
+        a.vpbroadcastd(ymm1, xmm1)?;
+        a.vpcmpgtd(ymm1, ymm1, ymmword_ptr(lanes))?;
+        a.vpandn(ymm1, ymm1, self.output.wide())?;
+        a.vpaddd(ymm0, ymm0, ymm1)?;
         a.set_label(&mut reduce)?;
         a.vextracti128(xmm1, ymm0, 1)?;
         a.vpaddd(xmm0, xmm0, xmm1)?;
@@ -259,8 +281,12 @@ impl Kernel {
             a.vpshufd(xmm1, xmm0, order)?;
             a.vpaddd(xmm0, xmm0, xmm1)?;
         }
-        a.cmp(r9, r8)?;
-        a.je(done)?;
+        a.set_label(&mut done)?;
+        a.vmovd(eax, xmm0)?;
+        a.vzeroupper()?;
+        scale_sum(a, weight)?;
+        a.add(eax, r11d)?;
+        a.ret()?;
         a.set_label(&mut tail)?;
         self.evaluate(a, 0, true)?;
         // Only the low lane survives, including for broadcast constants.
@@ -268,11 +294,8 @@ impl Kernel {
         a.inc(r9)?;
         a.cmp(r9, r8)?;
         a.jb(tail)?;
-        a.set_label(&mut done)?;
-        a.vmovd(eax, xmm0)?;
-        a.vzeroupper()?;
-        scale_sum(a, weight)?;
-        a.add(eax, r11d)?;
-        a.ret()
+        a.jmp(done)?;
+        a.set_label(&mut lanes)?;
+        a.dd(&[0, 1, 2, 3, 4, 5, 6, 7])
     }
 }

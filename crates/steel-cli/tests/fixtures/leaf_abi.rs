@@ -4,6 +4,13 @@ use std::num::Wrapping as W;
 struct View(*const i32, usize);
 
 unsafe extern "C" {
+    fn stride(x: i32, y: i32) -> i32;
+    fn shared(x: i32, y: i32) -> i32;
+    fn rank(x: i32, y: i32) -> i32;
+    fn wrap_scale(x: i32, y: i32) -> i32;
+    fn live_arm(x: i32, y: i32, z: i32) -> i32;
+    fn pitch(x: i32) -> i32;
+    fn flip(x: i32) -> i32;
     fn score(x: i32, y: i32) -> i32;
     fn capped(x: i32, y: i32, t: i32) -> i32;
     fn low_two(x: i32, y: i32, u: i32, v: i32) -> i32;
@@ -53,6 +60,19 @@ fn check(x: i32, y: i32, n: usize) {
         assert_eq!(W(score(x, y)), expected);
         let (u, v) = (n as i32, (n >> 32) as i32);
         let other = W(u) + W(v);
+        assert_eq!(W(stride(x, y)), a + W(8) * b + W(17));
+        assert_eq!(W(shared(x, y)), a + W(4) * b - W(19));
+        assert_eq!(
+            W(rank(x, y)),
+            if x < y { expected + W(17) } else { expected }
+        );
+        assert_eq!(wrap_scale(x, y), y);
+        assert_eq!(
+            W(live_arm(x, y, u)),
+            if x < y { expected + W(u) } else { expected }
+        );
+        assert_eq!(W(pitch(x)), a * W(8) - W(37));
+        assert_eq!(W(flip(x)), W(37) - a);
         assert_eq!(W(capped(x, y, u)), (a + b).min(W(u)));
         assert_eq!(W(low_two(x, y, u, v)), (a + b).min(other));
         assert_eq!(W(score_cap(x, y, u)), expected.min(W(u)));

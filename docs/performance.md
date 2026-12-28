@@ -17,6 +17,56 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
+## Scalar expressions and checked AVX2 tails
+
+This revision targets pure expressions built from shared values and the last few elements of fused reductions. The [selector rules](ir-spec.md#arithmetic-in-a-scalar-selection) apply to wrapping `i32` arithmetic. The [machine-code tests](../crates/steel-codegen/src/native/fast/tests.rs) check the emitted instructions, including the addresses of the last vector loads. The execution tests cover signed extremes, live third arguments, short descriptors, identical and overlapping slices, and a nonzero bias in every lane.
+
+The following measurements used Windows x86-64 on logical CPU 2 of an Intel Core i5-12450HX. Steel used `-O3 --cpu=avx2` without a profile. Rust 1.99.0 used `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`. To repeat the paired runs, save the previous release compiler from `80ef6ef` before rebuilding. Pass both compiler paths to each script, then repeat in reverse order. The logs call the saved executable `before-lanes.exe` and the measured release `lanes-v3.exe`. The paired tables give median ns/call in forward / reverse Steel link order. Compare columns within each run. Different harnesses and runs have different overhead and CPU frequency.
+
+### Composed scalar functions
+
+The [leaf driver](../scripts/bench-leaves.mjs) now compiles [four more functions](../examples/scalars.stl) from the same source in both languages and checks 65,536 varying input pairs before timing. These are supplemental measurements. See [forward](benchmarks/lanes-leaves1-windows.txt) and [reverse](benchmarks/lanes-leaves2-windows.txt) for all results.
+
+| Workload | Steel 80ef6ef | New Steel | Rust |
+| --- | ---: | ---: | ---: |
+| `stride` | 3.067 / 3.079 | 2.833 / 2.835 | 2.851 / 2.831 |
+| `shared` | 3.000 / 2.939 | 2.789 / 2.827 | 2.821 / 2.830 |
+| `rank` | 2.907 / 2.904 | 2.862 / 2.885 | 4.348 / 4.305 |
+| `wrap_scale` | 3.019 / 2.865 | 2.851 / 2.841 | 2.799 / 2.811 |
+
+Steel reduced `stride` from six instructions before the return to one, and `shared` from eight to one. Both now use a single `lea`. The `wrap_scale` coefficient cancels modulo 2^32, leaving a register copy. Steel beat its previous version in all eight comparisons and Rust in five. Only `rank` had a large repeatable margin over Rust, about 33–34%. It compares the original arguments, reuses the subtraction flags and restores the factored term after the conditional move. Differences of a few picoseconds in the other cases are too small to establish an advantage.
+
+### Whole programs with two inputs
+
+The unchanged [stream driver](../scripts/bench-streams.mjs) compares [multi-function programs](../examples/streams.stl) with hand-fused Rust. See [forward](benchmarks/lanes-pair1-windows.txt) and [reverse](benchmarks/lanes-pair2-windows.txt) for all 18 inputs in each order.
+
+| Workload | Steel 80ef6ef | New Steel | Rust |
+| --- | ---: | ---: | ---: |
+| `pipeline 31` | 16.062 / 18.035 | 10.387 / 10.322 | 23.379 / 19.057 |
+| `pipeline 4096` | 646.289 / 643.604 | 639.746 / 640.234 | 637.939 / 640.430 |
+| `pipeline 65536` | 12189.062 / 12250.000 | 12252.344 / 12246.094 | 12481.250 / 12410.156 |
+| `stages 31` | 18.016 / 16.364 | 10.304 / 10.395 | 20.155 / 24.290 |
+| `features 4096` | 526.660 / 517.090 | 519.873 / 524.365 | 519.678 / 514.844 |
+| `envelope 31` | 12.710 / 17.299 | 10.133 / 9.672 | 20.408 / 19.085 |
+| `envelope 4096` | 584.375 / 583.301 | 568.896 / 569.336 | 577.173 / 572.119 |
+| `envelope 65536` | 14837.500 / 14719.531 | 12851.562 / 12701.172 | 14257.031 / 14115.625 |
+
+Steel had a lower time than the previous build in 26/36 comparisons and than Rust in 26/36, with one tie against Rust at the printed precision. For 31 elements the scheduled loop now evaluates the final eight elements together and masks the one repeated result. This cut `pipeline` time by 35–43% relative to the previous compiler. For 65,536 elements `envelope` uses two memory operands per accumulator update and beat Rust by about 10% in both orders. Rust still led in both orders for `stages` and `features` at 4,096 elements.
+
+### Unchanged 40-case matrix
+
+The [report](../scripts/bench-report.mjs) uses three rounds per run and the matched math column for Rust. The [consistency script](../scripts/bench-consistency.mjs) counts strict wins across all nine rounds. The supplemental workloads above contribute no cases to this matrix.
+
+| Report | Steel lower median | Rust lower median | Steel lower every round |
+| --- | ---: | ---: | ---: |
+| [Run 1](benchmarks/lanes1-windows.txt) | 36 | 4 | 25 |
+| [Run 2](benchmarks/lanes2-windows.txt) | 32 | 8 | 22 |
+| [Run 3](benchmarks/lanes3-windows.txt) | 37 | 3 | 31 |
+
+Steel won all three medians in **31/40** cases, all nine rounds in **14/40** and 298/360 individual comparisons. The [previous series](#whole-program-fusion-across-multiple-inputs) recorded 33, 20 and 307 respectively. Rust won all three medians for `add`, `smaller` and aligned `dot 4096`. Results varied for `score`, two other dot products, aligned `positive 4096`, `mixed 65536` and `feedback 65536`.
+
+The Steel object bytes for [simple scalar functions](../examples/small.stl), [SIMD functions](../examples/simd.stl) and the four periodic kernels matched the previous compiler when compiled separately. These cases do not exercise the new expression and tail paths. In the Windows x64 objects, Steel and Rust both emit `8d 04 11 c3` for `add` (one `lea` and a return). Both versions of `smaller` contain a move, a comparison, a conditional move and a return, with opposite choices of the default register. Steel emits six instructions including the return for `score`, Rust eight. Timings include the call site, code placement and runtime variation. The matrix alone cannot attribute the changes between series to an optimizer change.
+
 ## Whole-program fusion across multiple inputs
 
 The [stream programs](../examples/streams.stl) exercise nested calls, adjacent loops, shared products, signed minima and maxima, and cancellation across calls. The [selector](ir-spec.md#reduction-fusion) fuses compatible ranges, keeps the original length checks and drops unnecessary element loads. These programs are measured separately from the unchanged 40-case matrix.
