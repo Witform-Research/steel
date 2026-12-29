@@ -1598,6 +1598,15 @@ fn band(a:&[i32],b:&[i32])->i32{minimum(a,b)-maximum(a,b)}
 fn opposite(a:&[i32],b:&[i32])->i32{energy(a)-cross(a,b)}
 fn strength(a:&[i32],b:&[i32])->i32{weighted(a,b)*2147483647}
 fn across(a:&[i32],b:&[i32],c:&[i32])->i32{cross(a,b)+cross(a,c)}
+fn reused(a:&[i32],b:&[i32])->i32{
+    let mut i:usize=0; let mut s=0;
+    while i<a.len(){
+        let x=a[i]; let y=b[i];
+        s=s+(x-y)*y;
+        i=i+1;
+    }
+    s
+}
 fn contrast(a:&[i32],b:&[i32])->i32{
     let mut i:usize=0; let mut s=9;
     while i<a.len(){s=s+(a[i]-b[i]);i=i+1;}
@@ -1649,6 +1658,7 @@ fn drop_second(a:&[i32],b:&[i32])->i32{let ignored=cross(a,b);energy(a)}
             "trimmed",
             "unused",
             "contrast",
+            "reused",
             "biased",
             "stages",
             "reverse",

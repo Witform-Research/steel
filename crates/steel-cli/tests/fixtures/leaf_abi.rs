@@ -211,8 +211,10 @@ fn main() {
         let start = 32 + offset;
         for lag in [-24, -17, -16, -9, -8, -7, -1, 0, 1, 7, 8, 9, 16, 17, 24] {
             let next = (start as i32 + lag) as usize;
-            for n in (0..=135).chain(246..=271).chain([
-                511, 512, 513, 4095, 4096, 4097, 8191, 8192, 8193, 8199, 8200, 8255, 8256, 16387,
+            // Straddle the eight-batch threshold after any alignment prefix
+            // and exercise every possible remainder of a 64-element batch.
+            for n in (0..=135).chain(246..=271).chain(510..=583).chain([
+                4095, 4096, 4097, 8191, 8192, 8193, 8199, 8200, 8255, 8256, 16387,
             ]) {
                 let a = &values[start..start + n];
                 let v = View(a.as_ptr(), n);

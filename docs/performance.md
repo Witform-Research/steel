@@ -17,6 +17,80 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
+## Overlapping dot products and fused vector loads
+
+The [dot benchmark](../scripts/bench-simd.mjs) uses two views of one array in the aligned case. Their starts are eight `i32` elements apart. The [whole programs](../examples/streams.stl) also exercise fusion across function calls and adjacent loops, with inputs from separate allocations. The original 40 cases, the Rust implementations, the input layouts and all timing scripts stayed unchanged.
+
+These measurements used logical CPU 2 of an Intel Core i5-12450HX on Windows x86-64. Steel used `-O3 --cpu=avx2` without a profile. Rust 1.99.0 used `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`. Other build activity on the machine overlapped parts of this experiment. Absolute times varied substantially. Compare implementations within one process and treat small differences cautiously.
+
+### Reusing checked reads
+
+The [AVX2 emitter](ir-spec.md#avx2-reductions-and-register-use) tests for overlap after at least eight complete 64-element batches remain. Both descriptors must cover the full range. For 4096 aligned elements one vector apart the first vector is loaded once, then each of 512 new vectors supplies one product and remains available for the next. This takes 513 vector loads instead of 1024. Each batch finishes with the carry in the same register. Two batches share a loop branch, with a direct entry into the second half for odd counts. Non-overlapping inputs retain independent cursors.
+
+The [tests](../crates/steel-codegen/src/native/fast/tests.rs) decode all three window loops and check the bounds guard, the odd entry, the addresses and the number of loads and products. The [execution fixture](../crates/steel-cli/tests/fixtures/leaf_abi.rs) checks both address orders, alignment prefixes, every remainder near the new threshold, separate buffers and short-input traps.
+
+### Evaluation method
+
+The baseline is `eb250c5`. For the paired measurements, save its release executable as `target/before-window.exe` and rebuild the current release. Run each command twice, reversing the two paths for the second run.
+
+```sh
+node scripts/bench-leaves.mjs target/before-window.exe target/release/stl.exe
+node scripts/bench-streams.mjs target/before-window.exe target/release/stl.exe
+```
+
+The first implementation reused loads with one batch per branch. It won only 4/9 rounds for aligned dot at 4096, despite halving the number of loads. The [first](benchmarks/window1-windows.txt), [second](benchmarks/window2-windows.txt) and [third](benchmarks/window3-windows.txt) reports, [leaf runs](benchmarks/window-leaves1-windows.txt) in [both orders](benchmarks/window-leaves2-windows.txt) and [stream runs](benchmarks/window-streams1-windows.txt) in [both orders](benchmarks/window-streams2-windows.txt) retain those observations. We then compared issuing two independent products at a time with sharing a branch across two batches on lengths from 512 to 32768 excluding 4096. The paired batches won more often across these lengths. All final numbers below come from fresh runs. Since the original matrix informed this iteration, they measure repeatability on this machine and do not establish performance on unseen workloads.
+
+### Final measurements
+
+Each paired table reports median nanoseconds per call with the previous Steel object linked first / second. The [leaf driver](../scripts/bench-leaves.mjs) checks inputs from the same allocation and from independent allocations. A lag of 8 means that the second slice begins eight elements after the first. See the [forward](benchmarks/window-final-leaves1-windows.txt) and [reverse](benchmarks/window-final-leaves2-windows.txt) runs for every offset.
+
+| Workload | Steel eb250c5 | New Steel | Rust |
+| --- | ---: | ---: | ---: |
+| `dot 4096 lag 0` | 136.499 / 164.575 | 139.526 / 160.718 | 139.917 / 166.174 |
+| `dot 4096 lag 1` | 161.914 / 179.028 | 162.842 / 179.639 | 161.462 / 181.567 |
+| `dot 4096 lag 8` | 136.609 / 158.191 | 136.865 / 157.703 | 136.719 / 158.203 |
+| `dot 4096 lag -8` | 136.902 / 150.415 | 138.416 / 151.929 | 137.634 / 152.100 |
+| `dot 4096 lag 16` | 140.710 / 147.888 | 141.553 / 150.610 | 138.098 / 168.140 |
+| `dot 4096 lag 24` | 140.820 / 158.899 | 140.369 / 157.556 | 142.773 / 159.485 |
+| `dot 4096 lag 8192` | 138.403 / 200.977 | 136.816 / 210.986 | 141.089 / 230.005 |
+| `dot split 4096 +0B` | 140.088 / 157.031 | 140.320 / 157.056 | 143.762 / 156.458 |
+| `dot split 4096 +4B` | 163.586 / 170.056 | 163.721 / 173.035 | 164.685 / 176.050 |
+
+Across these 18 comparisons, Steel beat Rust in 13 and the previous compiler in five. At lag 8 the difference from Rust was under 0.4% in both orders, with a different winner in each. The 64-byte aligned start in this driver and the 32-byte alignment requested by the original matrix can produce different placements. The lower load count is verifiable, but the timing advantage for this size does not generalize across drivers.
+
+### Complete programs
+
+In [these programs](../examples/streams.stl), short expression schedules process eight vectors per iteration. A single-use read can become the right memory operand of the following instruction. In `features`, a batch of 64 elements uses eight explicit loads and eight adds with memory operands. The number of elements read stays the same. In `pipeline` and `stages` both operands are reused, so the compiler keeps them in registers.
+
+The [stream driver](../scripts/bench-streams.mjs) checks full program results against hand-fused Rust and rotates timing order. See the [forward](benchmarks/window-final-streams1-windows.txt) and [reverse](benchmarks/window-final-streams2-windows.txt) runs for all 18 inputs in each order.
+
+| Workload | Steel eb250c5 | New Steel | Rust |
+| --- | ---: | ---: | ---: |
+| `pipeline 4096` | 212.488 / 209.534 | 203.149 / 208.655 | 206.299 / 209.534 |
+| `pipeline 65536` | 4085.938 / 4105.859 | 3840.234 / 4176.172 | 4328.516 / 4117.969 |
+| `stages 4096` | 211.462 / 214.734 | 205.164 / 205.237 | 203.528 / 208.716 |
+| `stages 65536` | 4244.922 / 4088.672 | 3873.438 / 3991.016 | 4153.125 / 4069.141 |
+| `features 4096` | 170.667 / 174.683 | 166.199 / 170.544 | 175.354 / 173.364 |
+| `features 65536` | 4033.594 / 3986.719 | 3640.234 / 3718.164 | 4010.938 / 3976.953 |
+| `weighted 4096` | 160.742 / 166.602 | 164.221 / 159.204 | 163.940 / 161.731 |
+| `weighted 65536` | 3715.625 / 3703.516 | 3834.180 / 3697.852 | 4032.812 / 3909.766 |
+| `envelope 4096` | 183.960 / 180.701 | 187.354 / 180.786 | 183.105 / 182.458 |
+| `envelope 65536` | 4050.000 / 4027.734 | 4055.469 / 4022.656 | 4580.469 / 4503.125 |
+
+Across all six programs, three sizes and two link orders, the new compiler beat Rust in **30/36** comparisons, tied once at the reported precision and beat previous Steel in 24/36. `pipeline` and `features` at 4096 beat both alternatives in both orders. At 65536, `features` used 6.5–9.2% less time than Rust. The winner against Rust varied with link order for `stages`, `weighted` and `envelope` at 4096 and for `pipeline` at 65536.
+
+### Original matrix after pairing batches
+
+The [consistency script](../scripts/bench-consistency.mjs) recomputes strict wins from the unrounded ratios of the raw times. Each run has three rounds. The additional whole-program and leaf measurements do not contribute cases to the matrix. The last column gives the median percentage of time saved relative to Rust for aligned `dot 4096`.
+
+| Report | Steel lower median | Rust lower median | Tied | Steel lower every round | Aligned dot 4096 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Run 1](benchmarks/window-final1-windows.txt) | 37 | 3 | 0 | 25 | 2.5% |
+| [Run 2](benchmarks/window-final2-windows.txt) | 36 | 4 | 0 | 28 | 7.4% |
+| [Run 3](benchmarks/window-final3-windows.txt) | 38 | 2 | 0 | 31 | 1.8% |
+
+Steel led all three medians in **35/40** cases, including all 21 SIMD cases, and won **21/40** in all nine rounds. It won **313/360** individual comparisons. The [previous series](#scalar-expressions-and-checked-avx2-tails) recorded 31, 14 and 298 respectively. Aligned dot at 4096 won eight of nine rounds, up from two in the previous series. The five cases without a repeatable median win were `feedback 65536`, `branch 64`, `add`, `smaller` and `score`. The scalar and periodic code paths did not change, so their fluctuations should not be attributed to this optimization.
+
 ## Scalar expressions and checked AVX2 tails
 
 This revision targets pure expressions built from shared values and the last few elements of fused reductions. The [selector rules](ir-spec.md#arithmetic-in-a-scalar-selection) apply to wrapping `i32` arithmetic. The [machine-code tests](../crates/steel-codegen/src/native/fast/tests.rs) check the emitted instructions, including the addresses of the last vector loads. The execution tests cover signed extremes, live third arguments, short descriptors, identical and overlapping slices, and a nonzero bias in every lane.

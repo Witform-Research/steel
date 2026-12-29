@@ -27,6 +27,7 @@ enum Calc {
 
 enum Step {
     Read(AsmRegister64),
+    FromMemory(Calc, Reg, Reg, AsmRegister64),
     Binary(Calc, Reg, Reg),
     Blend { mask: Reg, yes: Reg, no: Reg },
 }
@@ -87,7 +88,7 @@ impl Kernel {
                 _ => return None,
             }
         }
-        let mut steps = vec![];
+        let mut steps: Vec<(Reg, Step)> = vec![];
         for (i, node) in nodes.iter().enumerate() {
             let Some(end) = last[i] else { continue };
             if regs[i].is_some() {
@@ -139,6 +140,18 @@ impl Kernel {
                 }
                 _ => return None,
             };
+            // The previous live step may be a read even if dead DAG nodes
+            // separate it from its consumer. A memory operand is valid only
+            // if this instruction consumes the final use of the register.
+            let step = match (&step, steps.last()) {
+                (&Step::Binary(op, l, r), Some(&(src, Step::Read(base))))
+                    if src.0 == r.0 && l.0 != r.0 && occupied[r.0] == Some(i) =>
+                {
+                    steps.pop();
+                    Step::FromMemory(op, l, r, base)
+                }
+                _ => step,
+            };
             // VEX reads all operands before writing the result. Reuse a
             // register at its last use. Exhaustion falls back to Cranelift.
             let reg = Reg(occupied
@@ -179,17 +192,31 @@ impl Kernel {
             match *step {
                 Step::Read(base) if scalar => a.vmovd(dest.low(), dword_ptr(base + r9 * 4))?,
                 Step::Read(base) => a.vmovdqu(out, ymmword_ptr(base + r9 * 4 + disp))?,
-                Step::Binary(op, l, r) => {
-                    let (l, r) = (l.wide(), r.wide());
-                    match op {
-                        Calc::Add => a.vpaddd(out, l, r)?,
-                        Calc::Sub => a.vpsubd(out, l, r)?,
-                        Calc::Mul => a.vpmulld(out, l, r)?,
-                        Calc::Gt => a.vpcmpgtd(out, l, r)?,
-                        Calc::Eq => a.vpcmpeqd(out, l, r)?,
-                        Calc::Min => a.vpminsd(out, l, r)?,
-                        Calc::Max => a.vpmaxsd(out, l, r)?,
+                Step::Binary(op, l, r) | Step::FromMemory(op, l, r, _) => {
+                    let left = l.wide();
+                    // iced-x86 exposes different operand types for memory and registers.
+                    macro_rules! apply {
+                        ($rhs:expr) => {
+                            match op {
+                                Calc::Add => a.vpaddd(out, left, $rhs)?,
+                                Calc::Sub => a.vpsubd(out, left, $rhs)?,
+                                Calc::Mul => a.vpmulld(out, left, $rhs)?,
+                                Calc::Gt => a.vpcmpgtd(out, left, $rhs)?,
+                                Calc::Eq => a.vpcmpeqd(out, left, $rhs)?,
+                                Calc::Min => a.vpminsd(out, left, $rhs)?,
+                                Calc::Max => a.vpmaxsd(out, left, $rhs)?,
+                            }
+                        };
                     }
+                    if let Step::FromMemory(_, _, _, base) = *step {
+                        if !scalar {
+                            apply!(ymmword_ptr(base + r9 * 4 + disp));
+                            continue;
+                        }
+                        // A vector memory operand would overread short inputs.
+                        a.vmovd(r.low(), dword_ptr(base + r9 * 4))?;
+                    }
+                    apply!(r.wide());
                 }
                 Step::Blend { mask, yes, no } => {
                     a.vpblendvb(out, no.wide(), yes.wide(), mask.wide())?
@@ -201,7 +228,6 @@ impl Kernel {
 
     pub(super) fn emit(&self, a: &mut CodeAssembler, weight: i32, hot: Option<i32>) -> Encoded<()> {
         let mut pair = a.create_label();
-        let mut single = a.create_label();
         let mut partial = a.create_label();
         let mut lanes = a.create_label();
         let mut reduce = a.create_label();
@@ -221,36 +247,50 @@ impl Kernel {
             a.jmp(reduce)?;
             a.set_label(&mut general)?;
         }
-        a.mov(r10, r8)?;
-        a.and(r10, -16)?;
-        a.je(single)?;
         let emit_pair = |a: &mut CodeAssembler, disp: i32| -> Encoded<()> {
             self.evaluate(a, disp, false)?;
             a.vpaddd(ymm0, ymm0, self.output.wide())?;
             self.evaluate(a, disp + 32, false)?;
             a.vpaddd(ymm1, ymm1, self.output.wide())
         };
-        // r9 is the exclusive end of the current batch. For an odd
-        // number of pairs, enter halfway with r9 = 16. The main loop
-        // advances the index just once for all four vectors.
+        let mut merge = a.create_label();
+        // Small schedules can amortize loop overhead over eight vectors.
+        // r10 is the checked end rounded down to a multiple of 64 elements.
+        // r9 addresses the midpoint, keeping every displacement in i8.
+        a.mov(r10, r8)?;
         if self.steps.len() <= 8 {
-            let mut half = a.create_label();
-            a.mov(r9d, r10d)?;
-            a.and(r9d, 16)?;
-            a.jne(half)?;
-            a.set_label(&mut pair)?;
-            a.add(r9, 32)?;
-            emit_pair(a, -128)?;
-            a.set_label(&mut half)?;
-        } else {
-            a.set_label(&mut pair)?;
-            a.add(r9, 16)?;
+            let mut remainder = a.create_label();
+            let mut batch = a.create_label();
+            a.and(r10, -64)?;
+            a.je(remainder)?;
+            a.mov(r9d, 32)?;
+            a.set_label(&mut batch)?;
+            for d in [-128, -64, 0, 64] {
+                emit_pair(a, d)?;
+            }
+            a.add(r9, 64)?;
+            a.cmp(r9, r10)?;
+            a.jb(batch)?;
+            // The last midpoint is end-32, the next would be end+32.
+            // Resume at the exclusive end before handling any tail.
+            a.mov(r9, r10)?;
+            a.cmp(r9, r8)?;
+            a.je(merge)?;
+            a.set_label(&mut remainder)?;
+            a.mov(r10, r8)?;
         }
+        // At most three pairs remain after the wide loop. Larger schedules
+        // use just this compact loop for all their pairs.
+        a.and(r10, -16)?;
+        a.cmp(r9, r10)?;
+        a.je(merge)?;
+        a.set_label(&mut pair)?;
+        a.add(r9, 16)?;
         emit_pair(a, -64)?;
         a.cmp(r9, r10)?;
         a.jb(pair)?;
+        a.set_label(&mut merge)?;
         a.vpaddd(ymm0, ymm0, ymm1)?;
-        a.set_label(&mut single)?;
         a.test(r8b, 8)?;
         a.je(partial)?;
         self.evaluate(a, 0, false)?;

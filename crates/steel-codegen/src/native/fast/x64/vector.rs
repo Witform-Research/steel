@@ -127,21 +127,39 @@ fn window_batch(a: &mut CodeAssembler, base: AsmRegister64, lag: usize) -> Encod
     // Advance to the start of the upper input, then traverse its full
     // batches. Each load is within that input's own proven range.
     a.add(base, 128 + 32 * lag as i32)?;
-    a.set_label(&mut repeat)?;
-    for i in 0..8 {
-        let (prev, next) = if lag == 0 {
-            (ymm4, ymm4)
-        } else {
-            (regs[i % (2 * lag)], regs[(i + lag) % (2 * lag)])
-        };
-        let sum = sums[i % accumulators];
-        a.vmovdqu(next, ymmword_ptr(base + 32 * i as i32 - 128))?;
-        a.vpmulld(prev, prev, next)?;
-        a.vpaddd(sum, sum, prev)?;
+    let emit_batch = |a: &mut CodeAssembler| -> Encoded<()> {
+        for i in 0..8 {
+            let (prev, next) = if lag == 0 {
+                (ymm4, ymm4)
+            } else {
+                (regs[i % (2 * lag)], regs[(i + lag) % (2 * lag)])
+            };
+            let sum = sums[i % accumulators];
+            a.vmovdqu(next, ymmword_ptr(base + 32 * i as i32 - 128))?;
+            a.vpmulld(prev, prev, next)?;
+            a.vpaddd(sum, sum, prev)?;
+        }
+        a.add(base, 256)
+    };
+    // With a one-vector lag each batch returns the live vector to YMM4.
+    // Enter the second half directly for odd counts. As in the ordinary
+    // dot loop, JA stops on either zero or borrow after subtracting two.
+    if lag == 1 {
+        let mut half = a.create_label();
+        a.test(r10b, 1)?;
+        a.jne(half)?;
+        a.set_label(&mut repeat)?;
+        emit_batch(a)?;
+        a.set_label(&mut half)?;
+        emit_batch(a)?;
+        a.sub(r10, 2)?;
+        a.ja(repeat)?;
+    } else {
+        a.set_label(&mut repeat)?;
+        emit_batch(a)?;
+        a.dec(r10)?;
+        a.jne(repeat)?;
     }
-    a.add(base, 256)?;
-    a.dec(r10)?;
-    a.jne(repeat)?;
     a.add(base, -128)?;
     if lag == 2 {
         a.vpxor(ymm2, ymm2, ymm2)?;
@@ -311,9 +329,10 @@ pub(super) fn emit(a: &mut CodeAssembler, p: &Plan, id: Id, weight: i32) -> Enco
     if let Term::Product(other) = term
         && other != base
     {
-        // For small working sets avoid dispatching on overlap.
+        // Amortize the address tests and initial loads across at least
+        // eight full batches (512 elements after any alignment prefix).
         let mut general = a.create_label();
-        a.cmp(r10, 128)?;
+        a.cmp(r10, 8)?;
         a.jb(general)?;
         a.mov(r11, other)?;
         a.sub(r11, base)?;
