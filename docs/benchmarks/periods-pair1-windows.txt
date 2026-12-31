@@ -1,0 +1,22 @@
+win32 x64 avx2 rustc 1.99.0 (b940084d7 2026-09-28)
+v0 target/baseline.exe
+v1 target/release/stl.exe
+ns/call                           v0         v1       rust
+feedback 63                    1.938      2.071      1.962
+feedback 64                    2.023      1.390      1.973
+feedback 65                    2.089      2.151      1.959
+feedback 65535                 3.144      2.422      2.173
+feedback 65536                 3.177      1.708      2.148
+feedback 65537                 3.091      2.168      2.164
+feedback varying               3.540      2.345      2.606
+swing small 9                  4.867      4.141      5.939
+swing wide 9                   3.466      3.069      5.758
+swing small 64                37.989      9.874     11.389
+swing wide 64                 35.639     14.769     20.082
+swing small 1024             604.138      9.820     10.984
+swing wide 1024              616.974     32.997     40.244
+swing small 65536          37899.414      8.064      9.519
+swing wide 65536           35867.773     30.571     34.718
+reverse_cap                    1.209      1.141      1.176
+reverse_add                    1.141      1.144      1.162
+double_score                   1.777      1.162      1.172

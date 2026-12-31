@@ -253,6 +253,18 @@ impl Analysis<'_> {
         if op != other {
             return None;
         }
+        // The continuation may consume the same selected value twice,
+        // for example to double or square the result of an inlined call.
+        // Keep one select and let the backend reuse its result register.
+        if a == b && x == y && matches!(op, Op::Add | Op::Multiply) {
+            let Sym::Expr(value) = self.node(Node::Select(c, a, x))? else {
+                return None;
+            };
+            let Sym::Expr(id) = self.node(Node::Binary(op, value, value))? else {
+                return None;
+            };
+            return Some(id);
+        }
         let (yes, no, common) = if b == y {
             (a, x, b)
         } else if op == Op::Subtract {

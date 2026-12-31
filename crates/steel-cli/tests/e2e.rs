@@ -1698,6 +1698,24 @@ fn native_leaves_keep_signed_flags_full_width_counts_and_slice_edges() {
     let mut src = include_str!("../../../examples/small.stl").to_owned();
     src.push_str(include_str!("../../../examples/simd.stl"));
     src.push_str(include_str!("../../../examples/scalars.stl"));
+    src.push_str(include_str!("../../../examples/recurrences.stl"));
+    src.push_str(
+        "
+        fn reverse_cap(x:i32,y:i32,z:i32)->i32{smaller(z,score(x,y))}
+        fn reverse_add(x:i32,y:i32,z:i32)->i32{add(z,score(x,y))}
+        fn live_add(x:i32,y:i32)->i32{add(x,score(x,y))}
+        fn double_score(x:i32,y:i32)->i32{let t=score(x,y);add(t,t)}
+        fn square_score(x:i32,y:i32)->i32{let t=score(x,y);t*t}
+        fn offset_feedback(n:usize,seed:i32)->i32{
+            let a=[seed,7];let mut i:usize=0;let mut x=17;
+            while i<n{x=6*x-a[i%2];i=i+1;} x
+        }
+        fn swapped(n:usize,seed:i32)->i32{
+            let a=[seed,7,3,2];let mut i:usize=0;let mut x=17;
+            while i<n{if x>=seed{x=x+a[i%4];}else{x=x-a[i%4];}i=i+1;} x
+        }
+    ",
+    );
     src.push_str(
         "
         fn live_arm(x:i32,y:i32,z:i32)->i32{if x<y{x+x+x+y+z}else{x-y-y}}

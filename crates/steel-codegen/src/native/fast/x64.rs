@@ -130,27 +130,29 @@ fn difference_select(
         let bias = other.bias;
         let sy = sy.wrapping_add(k - 1);
         // x + s*(x + t*y) also covers coefficients s*t > 8.
-        // Build the sum of distinct arguments first when possible.
         let scale_x = sx.wrapping_sub(1);
         let inner = [1, 2, 4, 8]
             .into_iter()
             .find(|&t| matches!(scale_x, 1 | 2 | 4 | 8) && scale_x * t == sy);
-        if inner.is_none() && (!matches!(sx, 1 | 2 | 3 | 5 | 9) || !matches!(sy, 1 | 2 | 4 | 8)) {
-            continue;
-        }
         let Some(cmov) = conditional_move(op, when_true) else {
             return Ok(false);
         };
-        if let Some(t) = inner {
+        // Once the first LEA has consumed x, SUB can run before the
+        // second LEA. The address calculation preserves the signed flags.
+        if matches!(sx, 2 | 3 | 5 | 9) && matches!(sy, 1 | 2 | 4 | 8) {
+            a.lea(eax, ptr(wide_x + wide_x * (sx - 1)))?;
+            a.sub(x, y)?;
+            a.lea(eax, ptr(rax + wide_y * sy + bias))?;
+        } else if let Some(t) = inner {
             a.lea(eax, ptr(wide_x + wide_y * t))?;
             a.lea(eax, ptr(wide_x + rax * scale_x + bias))?;
-        } else if sx == 1 {
+            a.sub(x, y)?;
+        } else if sx == 1 && matches!(sy, 1 | 2 | 4 | 8) {
             a.lea(eax, ptr(wide_x + wide_y * sy + bias))?;
+            a.sub(x, y)?;
         } else {
-            a.lea(eax, ptr(wide_x + wide_x * (sx - 1)))?;
-            a.lea(eax, ptr(rax + wide_y * sy + bias))?;
+            continue;
         }
-        a.sub(x, y)?;
         cmov(a, eax, x)?;
         if k == 2 {
             a.sub(eax, y)?;
@@ -174,6 +176,18 @@ fn before_rhs(mut disposable: [bool; 2], rhs: &Node) -> [bool; 2] {
         _ => return [false; 2],
     }
     disposable
+}
+
+// For commutative operations evaluate the complex operand into the
+// destination. A remaining argument can usually be read in place.
+fn complex_first(nodes: &[Node], l: Id, r: Id) -> (Id, Id) {
+    if matches!(nodes[l], Node::Arg(_) | Node::Const(_))
+        && !matches!(nodes[r], Node::Arg(_) | Node::Const(_))
+    {
+        (r, l)
+    } else {
+        (l, r)
+    }
 }
 
 fn expression(
@@ -201,6 +215,24 @@ fn expression(
             {
                 return Ok(true);
             }
+            // A shared pure subtree needs only one evaluation, even
+            // when it contains a selection that consumes an argument.
+            if l == r {
+                if !expression(a, p, l, scratch, disposable, budget)? {
+                    return Ok(false);
+                }
+                match op {
+                    Op::Add => a.add(out, out)?,
+                    Op::Subtract => a.xor(out, out)?,
+                    _ => a.imul_2(out, out)?,
+                }
+                return Ok(true);
+            }
+            let (l, r) = if op == Op::Subtract {
+                (l, r)
+            } else {
+                complex_first(&p.nodes, l, r)
+            };
             if !expression(
                 a,
                 p,
@@ -247,6 +279,13 @@ fn expression(
             // Reuse the actual compared values. Never compare the inputs
             // to a wrapping sum as a substitute for comparing the result.
             if let Some((op, l, r)) = super::extremum(&p.nodes, id) {
+                let (l, r) = match (&p.nodes[l], &p.nodes[r]) {
+                    (Node::Arg(_), Node::Arg(_)) => (r, l),
+                    _ => complex_first(&p.nodes, l, r),
+                };
+                if l == r {
+                    return expression(a, p, l, scratch, disposable, budget);
+                }
                 if !expression(
                     a,
                     p,

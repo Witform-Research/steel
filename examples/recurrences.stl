@@ -1,0 +1,22 @@
+fn feedback(seed: i32, n: usize) -> i32 {
+    let steps = [seed, seed + 1, seed - 1, seed + 2];
+    let mut i: usize = 0;
+    let mut x = 0;
+    while i < n {
+        x = x * 3 + steps[i % 4];
+        i = i + 1;
+    }
+    x
+}
+
+fn swing(seed: i32, n: usize) -> i32 {
+    let steps = [5, seed, 11];
+    let mut i: usize = 0;
+    let mut x = 0;
+    while i < n {
+        let step = steps[i % 3];
+        if x < seed { x = x + step; } else { x = x - step; }
+        i = i + 1;
+    }
+    x
+}

@@ -11,6 +11,15 @@ unsafe extern "C" {
     fn live_arm(x: i32, y: i32, z: i32) -> i32;
     fn pitch(x: i32) -> i32;
     fn flip(x: i32) -> i32;
+    fn feedback(seed: i32, n: usize) -> i32;
+    fn offset_feedback(n: usize, seed: i32) -> i32;
+    fn swing(seed: i32, n: usize) -> i32;
+    fn swapped(n: usize, seed: i32) -> i32;
+    fn reverse_cap(x: i32, y: i32, z: i32) -> i32;
+    fn reverse_add(x: i32, y: i32, z: i32) -> i32;
+    fn live_add(x: i32, y: i32) -> i32;
+    fn double_score(x: i32, y: i32) -> i32;
+    fn square_score(x: i32, y: i32) -> i32;
     fn score(x: i32, y: i32) -> i32;
     fn capped(x: i32, y: i32, t: i32) -> i32;
     fn low_two(x: i32, y: i32, u: i32, v: i32) -> i32;
@@ -60,6 +69,11 @@ fn check(x: i32, y: i32, n: usize) {
         assert_eq!(W(score(x, y)), expected);
         let (u, v) = (n as i32, (n >> 32) as i32);
         let other = W(u) + W(v);
+        assert_eq!(W(reverse_cap(x, y, u)), expected.min(W(u)));
+        assert_eq!(W(reverse_add(x, y, u)), expected + W(u));
+        assert_eq!(W(live_add(x, y)), expected + a);
+        assert_eq!(W(double_score(x, y)), expected + expected);
+        assert_eq!(W(square_score(x, y)), expected * expected);
         assert_eq!(W(stride(x, y)), a + W(8) * b + W(17));
         assert_eq!(W(shared(x, y)), a + W(4) * b - W(19));
         assert_eq!(
@@ -146,6 +160,81 @@ fn check(x: i32, y: i32, n: usize) {
     }
 }
 
+// Independent binary composition of the original state update. This also
+// covers counts too large to test by stepping through the source loop.
+fn affine(mut x: W<i32>, m: W<i32>, steps: &[W<i32>], n: usize) -> W<i32> {
+    let mut q = n / steps.len();
+    let mut scale = W(1);
+    let mut delta = W(0);
+    for &v in steps {
+        scale *= m;
+        delta = delta * m + v;
+    }
+    while q != 0 {
+        if q & 1 != 0 {
+            x = x * scale + delta;
+        }
+        delta = delta * scale + delta;
+        scale *= scale;
+        q >>= 1;
+    }
+    for &v in &steps[..n % steps.len()] {
+        x = x * m + v;
+    }
+    x
+}
+
+fn recurrences() {
+    for seed in [
+        i32::MIN,
+        i32::MAX,
+        -1431655765,
+        -12345,
+        -15,
+        -1,
+        0,
+        1,
+        7,
+        121,
+        567890,
+    ] {
+        let s = W(seed);
+        let mut a = W(0);
+        let mut b = W(17);
+        for n in 0..=1024 {
+            unsafe {
+                assert_eq!(W(swing(seed, n)), a, "seed={seed}, n={n}");
+                assert_eq!(W(swapped(n, seed)), b, "seed={seed}, n={n}");
+            }
+            let d = [W(5), s, W(11)][n % 3];
+            a = if a < s { a + d } else { a - d };
+            let e = [s, W(7), W(3), W(2)][n % 4];
+            b = if b >= s { b + e } else { b - e };
+        }
+        let edges = (1..64).flat_map(|bit| {
+            let n = 1usize << bit;
+            [n - 1, n, n + 1]
+        });
+        for n in (0..512)
+            .chain(edges)
+            .chain([0x12345678_deadbeef, usize::MAX - 1, usize::MAX])
+        {
+            let positive = affine(W(0), W(3), &[s, s + W(1), s - W(1), s + W(2)], n);
+            let negative = affine(W(17), W(6), &[-s, W(-7)], n);
+            unsafe {
+                assert_eq!(W(feedback(seed, n)), positive, "seed={seed}, n={n}");
+                assert_eq!(W(offset_feedback(n, seed)), negative, "seed={seed}, n={n}");
+            }
+        }
+    }
+    // At seed zero, after three steps the six-state cycle starts at 6.
+    // Include high bits that change n % 6 even when the low word is zero.
+    for n in [1usize << 32, 1usize << 63, usize::MAX - 1, usize::MAX] {
+        let expected = [6, 1, 1, -10, -5, -5][(n - 3) % 6];
+        assert_eq!(unsafe { swing(0, n) }, expected);
+    }
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--short") {
         let data = vec![42i32; 16392];
@@ -156,6 +245,16 @@ fn main() {
         std::hint::black_box(unsafe { dot(&a, &b) });
         return;
     }
+    // A missed optimization must fail the test instead of interpreting
+    // usize::MAX loop iterations. Limit only the recurrence checks.
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        recurrences();
+        send.send(()).unwrap();
+    });
+    receive
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
     let edges = [
         i32::MIN,
         i32::MIN + 1,

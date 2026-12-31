@@ -44,7 +44,7 @@ fn shared_affine_values_lower_to_wrapping_address_arithmetic() {
     }
     assert_eq!(
         ops("rank"),
-        [M::Lea, M::Lea, M::Sub, M::Cmovge, M::Sub, M::Ret]
+        [M::Lea, M::Sub, M::Lea, M::Cmovge, M::Sub, M::Ret]
     );
     assert_eq!(ops("wrap_scale"), [M::Mov, M::Ret]);
 }
@@ -66,7 +66,10 @@ fn inlined_arithmetic_and_extrema_keep_wrapping_values_in_registers() {
         fn ordered(x:i32,y:i32)->i32{
             let lo=smaller(x,y);let hi=if y<=x{x}else{y};add(lo,hi)
         }
-        fn same_term(x:i32,y:i32,z:i32)->i32{smaller(x+z,y+z)}"
+        fn same_term(x:i32,y:i32,z:i32)->i32{smaller(x+z,y+z)}
+        fn reverse_cap(x:i32,y:i32,z:i32)->i32{smaller(z,score(x,y))}
+        fn double_score(x:i32,y:i32)->i32{let t=score(x,y);add(t,t)}
+        fn reverse_add(x:i32,y:i32,z:i32)->i32{add(z,score(x,y))}"
     ));
     steel_mir::inline_small_calls(&mut p).unwrap();
     let ops = |i: usize| {
@@ -83,8 +86,8 @@ fn inlined_arithmetic_and_extrema_keep_wrapping_values_in_registers() {
         ops(4),
         [
             M::Lea,
-            M::Lea,
             M::Sub,
+            M::Lea,
             M::Cmovge,
             M::Sub,
             M::Cmp,
@@ -96,6 +99,13 @@ fn inlined_arithmetic_and_extrema_keep_wrapping_values_in_registers() {
     assert_eq!(ops(5).iter().filter(|&&op| op == M::Cmp).count(), 2);
     assert_eq!(ops(6), [M::Lea, M::Ret]);
     assert_eq!(ops(7), min_of_sums);
+    assert_eq!(ops(8), ops(4));
+    for i in [9, 10] {
+        assert_eq!(
+            ops(i),
+            [M::Lea, M::Sub, M::Lea, M::Cmovge, M::Sub, M::Add, M::Ret]
+        );
+    }
 }
 
 #[cfg(all(
@@ -343,28 +353,35 @@ fn exhausted_avx_registers_and_conditional_loads_keep_the_fallback() {
 #[test]
 fn recurrence_windows_match_binary_composition() {
     for factor in [0i32, 1, -1, 2, 6, 81, 625, i32::MIN, i32::MAX] {
-        let table = emit::coefficients(factor);
-        let (rows, remainder) = table.as_chunks::<128>();
-        assert!(rows.len() <= 16 && remainder.is_empty());
-        for count in (0..=260u64).chain([0x1234_5678_dead_beef, 1 << 32, 1 << 63, u64::MAX]) {
-            let (mut expected, mut shift) = (19i32, -37i32);
-            let (mut m, mut q) = (factor, count);
-            while q > 0 {
-                if q & 1 != 0 {
-                    expected = expected.wrapping_mul(m).wrapping_add(shift);
+        for (bits, table) in [
+            (4, emit::coefficients(factor)),
+            (5, emit::digit_table::<5>(factor)),
+        ] {
+            let rows = table.chunks_exact(8 << bits);
+            assert!(rows.len() <= 64usize.div_ceil(bits) && rows.remainder().is_empty());
+            for count in (0..=260u64).chain([0x1234_5678_dead_beef, 1 << 32, 1 << 63, u64::MAX]) {
+                let (mut expected, mut shift) = (19i32, -37i32);
+                let (mut m, mut q) = (factor, count);
+                while q > 0 {
+                    if q & 1 != 0 {
+                        expected = expected.wrapping_mul(m).wrapping_add(shift);
+                    }
+                    shift = shift.wrapping_mul(m).wrapping_add(shift);
+                    m = m.wrapping_mul(m);
+                    q >>= 1;
                 }
-                shift = shift.wrapping_mul(m).wrapping_add(shift);
-                m = m.wrapping_mul(m);
-                q >>= 1;
+                let mut actual = 19i32;
+                for (row, data) in rows.clone().enumerate() {
+                    let j = ((count >> (bits * row)) & ((1 << bits) - 1)) as usize * 8;
+                    let m = i32::from_le_bytes(data[j..j + 4].try_into().unwrap());
+                    let b = i32::from_le_bytes(data[j + 4..j + 8].try_into().unwrap());
+                    actual = actual.wrapping_mul(m).wrapping_add(b.wrapping_mul(-37));
+                }
+                assert_eq!(
+                    actual, expected,
+                    "factor={factor} count={count} bits={bits}"
+                );
             }
-            let mut actual = 19i32;
-            for (row, data) in rows.iter().enumerate() {
-                let j = ((count >> (4 * row)) & 15) as usize * 8;
-                let m = i32::from_le_bytes(data[j..j + 4].try_into().unwrap());
-                let b = i32::from_le_bytes(data[j + 4..j + 8].try_into().unwrap());
-                actual = actual.wrapping_mul(m).wrapping_add(b.wrapping_mul(-37));
-            }
-            assert_eq!(actual, expected, "factor={factor} count={count}");
         }
     }
 }
@@ -776,8 +793,8 @@ fn native_select_and_cycle_reuse_flags_without_a_branch() {
             .map(|i| i.mnemonic())
             .collect::<Vec<_>>()
     };
-    assert_eq!(ops(0), [M::Lea, M::Lea, M::Sub, M::Cmovge, M::Sub, M::Ret]);
-    assert_eq!(ops(4), ops(0));
+    assert_eq!(ops(0), [M::Lea, M::Sub, M::Lea, M::Cmovge, M::Sub, M::Ret]);
+    assert_eq!(ops(4), [M::Lea, M::Lea, M::Sub, M::Cmovge, M::Sub, M::Ret]);
     assert!(ops(5).contains(&M::Imul));
     assert_eq!(
         ops(1),

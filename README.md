@@ -43,15 +43,15 @@ On Windows and Linux x86-64 the default `--cpu=generic` keeps the 128-bit baseli
 ```sh
 target/release/stl build examples/simd.stl -O3 --cpu=native --emit=obj -o simd.o
 node scripts/bench-report.mjs --avx2
-node scripts/bench-report.mjs docs/benchmarks/window-final1-windows.txt
+node scripts/bench-report.mjs docs/benchmarks/periods1-windows.txt
 node scripts/bench-kernels.mjs --avx2
 node scripts/bench-fusion.mjs --avx2
 node scripts/bench-leaves.mjs
 node scripts/bench-streams.mjs
-node scripts/bench-consistency.mjs docs/benchmarks/window-final1-windows.txt docs/benchmarks/window-final2-windows.txt docs/benchmarks/window-final3-windows.txt
+node scripts/bench-consistency.mjs docs/benchmarks/periods1-windows.txt docs/benchmarks/periods2-windows.txt docs/benchmarks/periods3-windows.txt
 ```
 
-The 40-case report enables AVX2 for both Steel and Rust. The [leaf benchmark](scripts/bench-leaves.mjs) also checks [composed scalar expressions](examples/scalars.stl) against Rust compiled from the same source. The separate [stream benchmark](scripts/bench-streams.mjs) compares multi-function Steel programs with manually fused Rust formulas. Pass two Steel compiler paths to compare builds. See [measurements and limitations](docs/performance.md) for timings, short [leaf functions](examples/small.stl) and the cases Rust wins.
+The 40-case report enables AVX2 for both Steel and Rust. The [leaf benchmark](scripts/bench-leaves.mjs) also checks [composed scalar expressions](examples/scalars.stl) against Rust compiled from the same source. The separate [stream benchmark](scripts/bench-streams.mjs) compares multi-function Steel programs with manually fused Rust formulas. Pass two Steel compiler paths to compare builds. See [measurements and limitations](docs/performance.md) for timings, short [leaf functions](examples/small.stl) and the cases Rust wins. The [recurrence benchmark](scripts/bench-recurrences.mjs) accepts two compiler paths and gives Rust the same cycle skipping and five-bit tables as Steel.
 
 One example sums the product of two repeating signals. A billion requested samples produce `1999999997`. The optimizer evaluates only one 15-element period. The host requires zero bytes of shadow stack.
 

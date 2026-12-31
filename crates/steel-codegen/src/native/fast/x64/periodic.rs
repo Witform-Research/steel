@@ -1,7 +1,7 @@
 //! Register-only lowering for small periodic polynomials. The coefficients
 //! are the same as in the Cranelift path. Tables are local RIP-relative data
 //! after the return, never indexed with an unbounded argument.
-use super::super::{emit::coefficients, prefix::Prefixes};
+use super::super::{emit::digit_table, prefix::Prefixes};
 use super::*;
 
 // For d not a power of two, let k = 64 + floor(log2 d). Rounding 2^k/d
@@ -371,8 +371,10 @@ fn linear(
     Ok(true)
 }
 
-// Registers on entry to the digit loop: eax = state, r10d = whole-period
-// offset, rcx = remaining count, r8 = prefix index in bytes, r9d = input.
+// For F(s) = factor*s + offset, F^q(initial) = initial + S(q)*delta,
+// where delta = F(initial)-initial and S(q) = 1 + ... + factor^(q-1).
+// EAX accumulates S(q) from the digit table, R10D holds delta. This
+// avoids one multiply per digit and works even when factor-1 is even.
 fn affine(
     a: &mut CodeAssembler,
     p: &Prefixes,
@@ -382,7 +384,10 @@ fn affine(
     multiplier: i32,
 ) -> Encoded<()> {
     let period = p.rows.len();
-    let windows = coefficients(multiplier.wrapping_pow(period as u32));
+    const BITS: u32 = 5;
+    const ROW: usize = 8 << BITS;
+    let factor = multiplier.wrapping_pow(period as u32);
+    let windows = digit_table::<BITS>(factor);
     let mut data = a.create_label();
     let mut finish = a.create_label();
     a.mov(r9d, x)?;
@@ -392,29 +397,43 @@ fn affine(
     a.shl(r8, 4)?;
     a.lea(r11, ptr(data))?;
     a.imul_3(r10d, r9d, p.full[1])?;
-    if p.full[0] != 0 {
-        a.add(r10d, p.full[0])?;
+    let correction = p.full[0].wrapping_add(initial.wrapping_mul(factor.wrapping_sub(1)));
+    if correction != 0 {
+        a.add(r10d, correction)?;
     }
-    if initial == 0 {
-        a.xor(eax, eax)?;
-    } else {
-        a.mov(eax, initial)?;
-    }
-    for j in 0..windows.len() / 128 {
-        a.shr(rcx, if j == 0 { period.trailing_zeros() } else { 4 })?;
+    a.xor(eax, eax)?;
+    for j in 0..windows.len() / ROW {
+        a.shr(
+            rcx,
+            if j == 0 {
+                period.trailing_zeros()
+            } else {
+                BITS
+            },
+        )?;
         a.je(finish)?;
         a.mov(edx, ecx)?;
-        a.and(edx, 15)?;
-        let offset = 128 * j as i32;
-        if j != 0 || initial != 0 {
+        a.and(edx, (1i32 << BITS) - 1)?;
+        let offset = (ROW * j) as i32;
+        let delta = dword_ptr(r11 + rdx * 8 + offset + 4);
+        if j == 0 {
+            a.mov(eax, delta)?;
+        } else {
             a.imul_2(eax, dword_ptr(r11 + rdx * 8 + offset))?;
+            a.add(eax, delta)?;
         }
-        a.mov(edx, dword_ptr(r11 + rdx * 8 + offset + 4))?;
-        a.imul_2(edx, r10d)?;
-        a.add(eax, edx)?;
     }
     a.set_label(&mut finish)?;
+    a.imul_2(eax, r10d)?;
+    if initial != 0 {
+        a.add(eax, initial)?;
+    }
     let start = windows.len() as i32;
+    let mut partial = a.create_label();
+    a.test(r8d, r8d)?;
+    a.jne(partial)?;
+    a.ret()?;
+    a.set_label(&mut partial)?;
     a.imul_2(eax, dword_ptr(r11 + r8 + start + 12))?;
     a.imul_2(r9d, dword_ptr(r11 + r8 + start + 4))?;
     a.add(eax, dword_ptr(r11 + r8 + start))?;
@@ -461,7 +480,8 @@ pub(super) fn stateful(a: &mut CodeAssembler, p: &Plan, root: Id) -> Encoded<boo
     let Node::Cycle(ref steps) = p.nodes[*d] else {
         return Ok(false);
     };
-    if steps.len() != p.period
+    if steps.is_empty()
+        || steps.len() != p.period
         || !steps
             .iter()
             .all(|&id| id == bound || matches!(p.nodes[id], Node::Const(_)))
@@ -502,7 +522,47 @@ pub(super) fn stateful(a: &mut CodeAssembler, p: &Plan, root: Id) -> Encoded<boo
     } else {
         a.mov(eax, *initial)?;
     }
-    a.cmp(r8, p.period as i32)?;
+    // At a period boundary only EAX carries state. The phase and invariant
+    // operands are identical at the next boundary. Comparing two periods
+    // also catches alternating states, without speculating about overflow.
+    let period = p.period as i32;
+    if period <= 4 {
+        let pair = 2 * period;
+        let mut pairs = a.create_label();
+        let mut residual = a.create_label();
+        a.cmp(r8, pair)?;
+        a.jb(residual)?;
+        a.set_label(&mut pairs)?;
+        a.mov(ecx, eax)?;
+        for &id in steps.iter().chain(steps) {
+            if !update(a, id)? {
+                return Ok(false);
+            }
+        }
+        a.sub(r8, pair)?;
+        a.cmp(r8, pair)?;
+        a.jb(residual)?;
+        a.cmp(eax, ecx)?;
+        a.jne(pairs)?;
+        // The exact state repeated. Skip complete pairs only.
+        if (pair as u32).is_power_of_two() {
+            a.and(r8d, pair - 1)?;
+        } else {
+            // The only remaining divisor is six. Compute the quotient
+            // with the full count before forming the small remainder.
+            let Some((magic, shift)) = reciprocal(pair as usize) else {
+                return Ok(false);
+            };
+            a.mov(rax, magic)?;
+            a.mul(r8)?;
+            a.shr(rdx, shift)?;
+            a.imul_3(edx, edx, pair)?;
+            a.sub(r8d, edx)?;
+            a.mov(eax, ecx)?;
+        }
+        a.set_label(&mut residual)?;
+    }
+    a.cmp(r8, period)?;
     a.jb(tail)?;
     a.set_label(&mut body)?;
     for &id in steps {
@@ -510,9 +570,11 @@ pub(super) fn stateful(a: &mut CodeAssembler, p: &Plan, root: Id) -> Encoded<boo
             return Ok(false);
         }
     }
-    a.sub(r8, p.period as i32)?;
-    a.cmp(r8, p.period as i32)?;
-    a.jae(body)?;
+    a.sub(r8, period)?;
+    if period > 4 {
+        a.cmp(r8, period)?;
+        a.jae(body)?;
+    }
     a.set_label(&mut tail)?;
     for (i, &id) in steps.iter().take(p.period - 1).enumerate() {
         a.cmp(r8, i as i32)?;

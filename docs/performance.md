@@ -17,6 +17,53 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
+## Recurrence cycles and scalar results
+
+The [new native lowering](ir-spec.md#avx2-reductions-and-register-use) recognizes when a conditional accumulator returns to exactly the same state after two complete periods. It skips only further complete pairs and executes the remainder. A loop that never repeats still takes linear time. For [affine feedback](../examples/recurrences.stl), the x86-64 emitter accumulates a geometric sum with five-bit digits, multiplies by the whole-period difference once and bypasses an empty tail. For the four-step example this trades a 1024-byte digit table for a 1792-byte one.
+
+The runs below used Windows x86-64 on logical CPU 2 of an Intel Core i5-12450HX with Steel `-O3 --cpu=avx2` without a profile and Rust 1.99.0 with `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`. The baseline was `fa0ea8a`. The original matrix, inputs and Rust controls were unchanged. Separate exploratory timings compared four- and five-bit digits on other lengths. Those timings are excluded from the counts.
+
+### Original matrix
+
+| Run | Steel lower median | Rust lower median | Tie | Steel lower all rounds | Feedback 65536 time saved | Branch 64 time saved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [1](benchmarks/periods1-windows.txt) | 36 | 4 | 0 | 31 | 31.8% | 75.4% |
+| [2](benchmarks/periods2-windows.txt) | 36 | 3 | 1 | 29 | 32.0% | 76.3% |
+| [3](benchmarks/periods3-windows.txt) | 36 | 4 | 0 | 31 | 32.7% | 75.6% |
+
+The [consistency check](../scripts/bench-consistency.mjs) gives **33/40** strict median wins in all three reports, **27/40** wins across all nine rounds and **317/360** individual wins. The [preceding series](#overlapping-dot-products-and-fused-vector-loads) had 35, 21 and 313 respectively. Both targeted loops won nine rounds each. The scalar totals were 6/9 for `add`, 4/9 for `smaller` and 2/9 for `score`. None of the three won every median. The other inconsistent medians were aligned `sum` at 4096 and 65536, `cycle4 4096` and `mixed 65536`.
+
+The matrix's Rust branch control unrolls a period and executes every update. Its feedback control uses four-bit tables. The reported branch savings largely reflect early repetition for seeds between −15 and 15. The displayed 100.0% at 65536 is rounding. The calls still take time. For a comparison with the same shortcuts in both compilers use the following supplemental runs.
+
+### Matched recurrence and scalar measurements
+
+The [recurrence driver](../scripts/bench-recurrences.mjs) gives Rust explicit two-period skipping, a five-bit geometric sum table and a direct return for complete periods. Both Steel compilers receive the same source loops. All three implementations link into a single process with the same C ABI. A direct source computation checks results before timing. The driver checks timed checksums, calibrates repetitions, rotates calls and discards a warmup rotation. The two figures per cell are medians in nanoseconds per call in [forward](benchmarks/periods-pair1-windows.txt) / [reverse](benchmarks/periods-pair2-windows.txt) Steel link order. The small seed sequence matches the original branch sequence. The wide sequence takes successive wrapping multiples of 1640531513.
+
+| Workload | Steel fa0ea8a | New Steel | Hand-optimized Rust |
+| --- | ---: | ---: | ---: |
+| `feedback 65535` | 3.144 / 3.845 | 2.422 / 2.458 | 2.173 / 2.330 |
+| `feedback 65536` | 3.177 / 3.846 | 1.708 / 2.297 | 2.148 / 2.968 |
+| `feedback 65537` | 3.091 / 2.957 | 2.168 / 2.169 | 2.164 / 2.130 |
+| `feedback varying` | 3.540 / 4.018 | 2.345 / 2.546 | 2.606 / 2.843 |
+| `swing small 64` | 37.989 / 31.547 | 9.874 / 7.995 | 11.389 / 9.673 |
+| `swing wide 64` | 35.639 / 27.075 | 14.769 / 12.361 | 20.082 / 14.565 |
+| `swing small 65536` | 37899.414 / 35932.812 | 8.064 / 8.286 | 9.519 / 9.558 |
+| `swing wide 65536` | 35867.773 / 36045.703 | 30.571 / 32.645 | 34.718 / 37.216 |
+| `reverse_cap` | 1.209 / 1.147 | 1.141 / 1.140 | 1.176 / 1.143 |
+| `reverse_add` | 1.141 / 1.174 | 1.144 / 1.139 | 1.162 / 1.168 |
+| `double_score` | 1.777 / 1.183 | 1.162 / 1.227 | 1.172 / 1.219 |
+
+Across all 18 supplemental cases and both link orders, Steel beat Rust in 29/36 comparisons and previous Steel in 30/36. Compared with Rust using the same identities, the time saved was **20–23%** for `feedback 65536` and **13–17%** for `swing small 64`. Rust led in both orders for the neighboring counts 65535 and 65537. At 63, the new compiler was slower than previous Steel in both runs. The results are specific to these inputs and this machine.
+
+The [leaf runs](benchmarks/periods-leaves1-windows.txt) in [both orders](benchmarks/periods-leaves2-windows.txt) include ramp and varying inputs. The standalone addition is already one `lea` and a return in both compilers. Steel can now reuse one selected value for a double or square and keep an argument in place when it appears before a more complex commutative operand. Wins of a few picoseconds for isolated calls are sensitive to placement and timing variation.
+
+To repeat the paired tests, save the previous release as `target/baseline.exe` before rebuilding. Run the following commands, then reverse the two paths for each script. Omit the executable suffix on Linux.
+
+```sh
+node scripts/bench-recurrences.mjs target/baseline.exe target/release/stl.exe
+node scripts/bench-leaves.mjs target/baseline.exe target/release/stl.exe
+```
+
 ## Overlapping dot products and fused vector loads
 
 The [dot benchmark](../scripts/bench-simd.mjs) uses two views of one array in the aligned case. Their starts are eight `i32` elements apart. The [whole programs](../examples/streams.stl) also exercise fusion across function calls and adjacent loops, with inputs from separate allocations. The original 40 cases, the Rust implementations, the input layouts and all timing scripts stayed unchanged.

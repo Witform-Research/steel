@@ -574,11 +574,17 @@ impl Emitter<'_, '_> {
 }
 
 pub(super) fn coefficients(factor: i32) -> Vec<u8> {
+    digit_table::<4>(factor)
+}
+
+// A digit d of weight w stores (factor^(d*w), S(d*w)), with S the
+// geometric sum starting at 1. Keep enough rows for a full u64 count.
+pub(super) fn digit_table<const BITS: u32>(factor: i32) -> Vec<u8> {
     let mut table = Vec::new();
     let (mut m, mut b) = (factor, 1i32);
-    for _ in 0..16 {
+    for _ in 0..64u32.div_ceil(BITS) {
         let (mut a, mut c) = (1i32, 0i32);
-        for _ in 0..16 {
+        for _ in 0..(1 << BITS) {
             table.extend_from_slice(&a.to_le_bytes());
             table.extend_from_slice(&c.to_le_bytes());
             a = a.wrapping_mul(m);
