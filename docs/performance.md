@@ -17,6 +17,64 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
+## Combined comparisons and periodic prefixes
+
+The [scalar selector](ir-spec.md#arithmetic-in-a-scalar-selection) follows one comparison through an inlined arithmetic expression. In the Windows x86-64 object, `add(score(x,y),smaller(x,y))` fell from 12 instructions (32 bytes) to four (9 bytes) including the return. The final body computes `4*x+y` and `x-y`, selecting the latter from the signed flags of the subtraction. A reversed minimum uses the same lowering. The native tests check the instruction sequences and compare exported functions with wrapping arithmetic on extreme and pseudorandom inputs.
+
+Standalone `add` still has identical machine code in both compilers (`8d 04 11 c3`). Steel now compares the two register arguments before the move in `smaller`. Both compilers use four instructions. Standalone `score` retains its previous six instructions. These indirect-call timings include the caller and are sensitive to code placement. An isolated win for identical bytes cannot establish a compiler advantage.
+
+For `mixed`, counts below one period bypass the entire full-period polynomial. Three coefficient columns let the prefix use memory operands for multiply and add. The 15-residue table grows from 120 to 180 bytes. The original full-width quotient, remainder and slice guards are unchanged. Exploratory trials of an extra reciprocal path for small counts and six AVX2 accumulators for sums showed no consistent advantage and were dropped.
+
+### Original matrix
+
+Three consecutive invocations of `node scripts/bench-report.mjs --avx2` ran on logical CPU 2 of an Intel Core i5-12450HX, Windows x86-64, Rust 1.99.0. The previous Steel build was `7b09443`. The matrix inputs, Rust implementations, timing loops and scoring are unchanged. Steel used `-O3 --cpu=avx2` without a profile. Rust used `-Copt-level=3 -Ctarget-feature=+avx2 -Coverflow-checks=off`.
+
+| Run | Steel lower median | Rust lower median | Steel lower all three rounds |
+| --- | ---: | ---: | ---: |
+| [1](benchmarks/selection1-windows.txt) | 38 | 2 | 34 |
+| [2](benchmarks/selection2-windows.txt) | 39 | 1 | 35 |
+| [3](benchmarks/selection3-windows.txt) | 36 | 4 | 34 |
+
+The [consistency check](../scripts/bench-consistency.mjs) reports **35/40** cases with a lower Steel median in every run, **32/40** with a lower time in all nine rounds and **333/360** individual wins. The [preceding series](#recurrence-cycles-and-scalar-results) recorded 33, 27 and 317. Both aligned sums, `cycle4 4096` and `mixed 65536` regained all three medians. Aligned `dot 4096` and `positive 4096` lost that distinction. Code for the SIMD reductions and `cycle4` was unchanged. The table gives median percentage of time saved relative to Rust. Negative values favor Rust.
+
+| Case | Run 1 | Run 2 | Run 3 | Steel medians | Steel rounds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `sum 4096 aligned` | 2.3% | 7.5% | 6.1% | 3/3 | 7/9 |
+| `sum 65536 aligned` | 6.5% | 3.2% | 8.2% | 3/3 | 8/9 |
+| `dot 4096 aligned` | -1.7% | 0.3% | -4.1% | 1/3 | 4/9 |
+| `positive 4096 aligned` | 7.5% | 8.4% | -1.5% | 2/3 | 5/9 |
+| `cycle4 4096` | 12.3% | 12.0% | 24.7% | 3/3 | 9/9 |
+| `mixed 65536` | 11.4% | 10.0% | 7.9% | 3/3 | 9/9 |
+| `add` | 3.3% | 4.2% | -8.2% | 2/3 | 5/9 |
+| `smaller` | -7.4% | 8.4% | -0.5% | 1/3 | 3/9 |
+| `score` | 9.0% | -18.5% | 0.8% | 2/3 | 5/9 |
+
+### Same-process comparison
+
+The expanded [leaf driver](../scripts/bench-leaves.mjs) adds four scalar compositions and six mixed-period workloads. It rotates two Steel builds and Rust through the same indirect calls and checks returned values before timing. The Rust mixed control uses the same polynomial identity with three coefficients per row. The matrix retains its separate Rust implementation with padded rows. These additional measurements are excluded from the 40 cases.
+
+Each cell shows median nanoseconds per call in [original](benchmarks/selection-pair1-windows.txt) / [reversed](benchmarks/selection-pair2-windows.txt) Steel link order.
+
+| Case | Steel `7b09443` | New Steel | Rust |
+| --- | ---: | ---: | ---: |
+| `add ramp` | 1.190 / 1.602 | 1.187 / 1.431 | 1.160 / 1.440 |
+| `smaller ramp` | 0.958 / 1.226 | 0.937 / 1.157 | 1.015 / 1.162 |
+| `score ramp` | 0.988 / 0.925 | 0.971 / 0.928 | 1.291 / 0.962 |
+| `credit` | 1.395 / 1.222 | 1.187 / 1.210 | 1.133 / 1.173 |
+| `reverse_credit` | 2.093 / 1.546 | 1.328 / 1.552 | 1.391 / 1.421 |
+| `mixed 4096` | 1.764 / 1.734 | 1.648 / 1.609 | 1.714 / 1.686 |
+| `mixed 65536` | 1.636 / 1.720 | 1.821 / 1.781 | 1.818 / 1.885 |
+
+Steel won 75/112 comparisons against Rust and 55/112 against the previous compiler across the full supplemental set. The shorter `credit` beat previous Steel in both orders but trailed Rust in both. The four mixed sizes in the original matrix won 36/36 rounds. In the supplemental driver `mixed 65536` was slower than previous Steel in both orders and split its wins against Rust. The separate measurements limit what can be inferred from the matrix alone.
+
+To repeat the supplemental comparison, preserve the previous compiler as `baseline.exe`, build the current release and run both orders. On Linux omit the executable suffix.
+
+```sh
+node scripts/bench-leaves.mjs baseline.exe target/release/stl.exe
+node scripts/bench-leaves.mjs target/release/stl.exe baseline.exe
+node scripts/bench-consistency.mjs docs/benchmarks/selection1-windows.txt docs/benchmarks/selection2-windows.txt docs/benchmarks/selection3-windows.txt
+```
+
 ## Recurrence cycles and scalar results
 
 The [new native lowering](ir-spec.md#avx2-reductions-and-register-use) recognizes when a conditional accumulator returns to exactly the same state after two complete periods. It skips only further complete pairs and executes the remainder. A loop that never repeats still takes linear time. For [affine feedback](../examples/recurrences.stl), the x86-64 emitter accumulates a geometric sum with five-bit digits, multiplies by the whole-period difference once and bypasses an empty tail. For the four-step example this trades a 1024-byte digit table for a 1792-byte one.

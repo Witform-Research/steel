@@ -20,6 +20,15 @@ unsafe extern "C" {
     fn live_add(x: i32, y: i32) -> i32;
     fn double_score(x: i32, y: i32) -> i32;
     fn square_score(x: i32, y: i32) -> i32;
+    fn credit(x: i32, y: i32) -> i32;
+    fn reverse_credit(x: i32, y: i32) -> i32;
+    fn recover(x: i32, y: i32) -> i32;
+    fn low_twice(x: i32, y: i32) -> i32;
+    fn product_pair(x: i32, y: i32) -> i32;
+    fn other_order(x: i32, y: i32) -> i32;
+    fn other_arg(x: i32, y: i32, z: i32) -> i32;
+    fn mixed15(seed: i32, n: usize) -> i32;
+    fn wide3(n: usize, x: i32) -> i32;
     fn score(x: i32, y: i32) -> i32;
     fn capped(x: i32, y: i32, t: i32) -> i32;
     fn low_two(x: i32, y: i32, u: i32, v: i32) -> i32;
@@ -74,6 +83,25 @@ fn check(x: i32, y: i32, n: usize) {
         assert_eq!(W(live_add(x, y)), expected + a);
         assert_eq!(W(double_score(x, y)), expected + expected);
         assert_eq!(W(square_score(x, y)), expected * expected);
+        assert_eq!(W(credit(x, y)), expected + a.min(b));
+        assert_eq!(W(reverse_credit(x, y)), expected + a.min(b));
+        assert_eq!(W(recover(x, y)), expected + b);
+        assert_eq!(W(low_twice(x, y)), W(2) * a.min(b));
+        assert_eq!(W(product_pair(x, y)), a * b);
+        let eq = if x == y { a * W(3) + b } else { a - b * W(2) };
+        assert_eq!(W(other_order(x, y)), eq + a.min(b));
+        assert_eq!(W(other_arg(x, y, u)), expected + a.min(W(u)));
+        // Count visits per residue, independently of prefix tables.
+        let visits =
+            |i: usize, period: usize| W((n / period) as i32) + W(i32::from(i < n % period));
+        let mut total = W(13);
+        for i in 0..15 {
+            total -=
+                [W(3), a, W(12)][i % 3] * [a, W(4), W(11), a - W(1), W(2)][i % 5] * visits(i, 15);
+        }
+        assert_eq!(W(mixed15(x, n)), total);
+        let wide = W(17) + a * (a * visits(0, 3) + W(100000) * visits(1, 3) + W(3) * visits(2, 3));
+        assert_eq!(W(wide3(n, x)), wide);
         assert_eq!(W(stride(x, y)), a + W(8) * b + W(17));
         assert_eq!(W(shared(x, y)), a + W(4) * b - W(19));
         assert_eq!(

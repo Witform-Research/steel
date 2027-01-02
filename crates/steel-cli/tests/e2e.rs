@@ -590,6 +590,7 @@ fn structured_programs_run_on_both_targets() {
         ("token.stl", 42),
         ("slice_sum.stl", 42),
         ("periodic.stl", 42),
+        ("identifier.stl", 0),
     ] {
         successful(cli().arg("check").arg(fixture(name)));
         for level in ["-O0", "-O2"] {
@@ -1706,6 +1707,22 @@ fn native_leaves_keep_signed_flags_full_width_counts_and_slice_edges() {
         fn live_add(x:i32,y:i32)->i32{add(x,score(x,y))}
         fn double_score(x:i32,y:i32)->i32{let t=score(x,y);add(t,t)}
         fn square_score(x:i32,y:i32)->i32{let t=score(x,y);t*t}
+        fn credit(x:i32,y:i32)->i32{add(score(x,y),smaller(x,y))}
+        fn reverse_credit(x:i32,y:i32)->i32{add(smaller(y,x),score(x,y))}
+        fn recover(x:i32,y:i32)->i32{add(score(x,y),y)}
+        fn low_twice(x:i32,y:i32)->i32{add(smaller(x,y),smaller(y,x))}
+        fn product_pair(x:i32,y:i32)->i32{smaller(x,y)*(if y>=x{y}else{x})}
+        fn other_order(x:i32,y:i32)->i32{add(if x==y{x*3+y}else{x-y*2},smaller(x,y))}
+        fn other_arg(x:i32,y:i32,z:i32)->i32{add(score(x,y),smaller(x,z))}
+        fn mixed15(seed:i32,n:usize)->i32{
+            let a=[3,seed,12]; let b=[seed,4,11,seed-1,2];
+            let mut i:usize=0;let mut s=13;
+            while i<n{s=s-a[i%3]*b[i%5];i=i+1;}s
+        }
+        fn wide3(n:usize,x:i32)->i32{
+            let a=[x,100000,3];let mut i:usize=0;let mut s=17;
+            while i<n{s=s+a[i%3]*x;i=i+1;}s
+        }
         fn offset_feedback(n:usize,seed:i32)->i32{
             let a=[seed,7];let mut i:usize=0;let mut x=17;
             while i<n{x=6*x-a[i%2];i=i+1;} x

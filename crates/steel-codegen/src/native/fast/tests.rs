@@ -813,6 +813,46 @@ fn native_select_and_cycle_reuse_flags_without_a_branch() {
     any(windows, target_os = "linux")
 ))]
 #[test]
+fn affine_selections_share_only_proven_comparisons() {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic as M};
+    let (mut p, names) = named_program(concat!(
+        include_str!("../../../../../examples/small.stl"),
+        "
+        fn credit(x:i32,y:i32)->i32{add(score(x,y),smaller(x,y))}
+        fn flipped(x:i32,y:i32)->i32{add(smaller(y,x),score(x,y))}
+        fn recover(x:i32,y:i32)->i32{add(score(x,y),y)}
+        fn repeated(x:i32,y:i32)->i32{add(smaller(x,y),smaller(y,x))}
+        fn product(x:i32,y:i32)->i32{smaller(x,y)*(if y>=x{y}else{x})}
+        fn unrelated(x:i32,y:i32,z:i32)->i32{add(score(x,y),smaller(x,z))}
+        fn unordered(x:i32,y:i32)->i32{add(if x==y{x*3+y}else{x-y*2},smaller(x,y))}"
+    ));
+    steel_mir::inline_small_calls(&mut p).unwrap();
+    let ops = |name: &str| {
+        let f = by_name(&p, &names, name);
+        let code = analyze(f).unwrap().leaf(false, f.span).unwrap().unwrap();
+        Decoder::new(64, &code, DecoderOptions::NONE)
+            .into_iter()
+            .map(|i| i.mnemonic())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ops("add"), [M::Lea, M::Ret]);
+    assert_eq!(ops("smaller"), [M::Cmp, M::Mov, M::Cmovl, M::Ret]);
+    assert_eq!(ops("credit"), [M::Lea, M::Sub, M::Cmovge, M::Ret]);
+    assert_eq!(ops("flipped"), ops("credit"));
+    assert_eq!(ops("recover"), [M::Lea, M::Sub, M::Lea, M::Cmovge, M::Ret]);
+    assert_eq!(ops("repeated"), [M::Cmp, M::Mov, M::Cmovl, M::Add, M::Ret]);
+    assert_eq!(ops("product"), [M::Mov, M::Imul, M::Ret]);
+    for name in ["unrelated", "unordered"] {
+        assert_eq!(ops(name).iter().filter(|&&op| op == M::Cmp).count(), 2);
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(windows, target_os = "linux")
+))]
+#[test]
 fn paired_sum_batches_touch_exactly_their_eight_vectors() {
     use iced_x86::{Decoder, DecoderOptions, Mnemonic as M, Register};
     let p = program(include_str!("../../../../../examples/simd.stl"));

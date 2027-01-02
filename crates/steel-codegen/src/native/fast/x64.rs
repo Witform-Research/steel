@@ -96,9 +96,12 @@ fn difference_select(
     root: Id,
     disposable: [bool; 2],
 ) -> Encoded<bool> {
-    let Node::Select(c, yes, no) = p.nodes[root] else {
+    let Some((c, yes, no)) = linear::Form::conditional(p, root) else {
         return Ok(false);
     };
+    if yes == no {
+        return yes.emit(a, eax);
+    }
     let Node::Binary(op, l, r) = p.nodes[c] else {
         return Ok(false);
     };
@@ -112,10 +115,6 @@ fn difference_select(
     let (wide_x, wide_y) = (INPUT[*i], INPUT[*j]);
     // Recognize x - k*y and a*x + b*y in either arm. The latter must
     // fit two address calculations, including the factored-out suffix.
-    let (Some(yes), Some(no)) = (linear::Form::collect(p, yes), linear::Form::collect(p, no))
-    else {
-        return Ok(false);
-    };
     for (diff, other, when_true) in [(&yes, &no, true), (&no, &yes, false)] {
         let Some((1, k @ (-1 | -2))) = diff.pair(*i, *j) else {
             continue;
@@ -139,7 +138,10 @@ fn difference_select(
         };
         // Once the first LEA has consumed x, SUB can run before the
         // second LEA. The address calculation preserves the signed flags.
-        if matches!(sx, 2 | 3 | 5 | 9) && matches!(sy, 1 | 2 | 4 | 8) {
+        if sy == 1 && matches!(sx, 1 | 2 | 4 | 8) {
+            a.lea(eax, ptr(wide_y + wide_x * sx + bias))?;
+            a.sub(x, y)?;
+        } else if matches!(sx, 2 | 3 | 5 | 9) && matches!(sy, 1 | 2 | 4 | 8) {
             a.lea(eax, ptr(wide_x + wide_x * (sx - 1)))?;
             a.sub(x, y)?;
             a.lea(eax, ptr(rax + wide_y * sy + bias))?;
@@ -215,6 +217,9 @@ fn expression(
             {
                 return Ok(true);
             }
+            if out == eax && difference_select(a, p, id, disposable)? {
+                return Ok(true);
+            }
             // A shared pure subtree needs only one evaluation, even
             // when it contains a selection that consumes an argument.
             if l == r {
@@ -279,13 +284,24 @@ fn expression(
             // Reuse the actual compared values. Never compare the inputs
             // to a wrapping sum as a substitute for comparing the result.
             if let Some((op, l, r)) = super::extremum(&p.nodes, id) {
-                let (l, r) = match (&p.nodes[l], &p.nodes[r]) {
-                    (Node::Arg(_), Node::Arg(_)) => (r, l),
-                    _ => complex_first(&p.nodes, l, r),
-                };
                 if l == r {
                     return expression(a, p, l, scratch, disposable, budget);
                 }
+                // Start the flag dependency on the original arguments.
+                // MOV leaves the signed comparison intact.
+                if let (Node::Arg(i), Node::Arg(j)) = (&p.nodes[l], &p.nodes[r])
+                    && let (Some(&x), Some(&y)) = (INT.get(*i), INT.get(*j))
+                {
+                    a.cmp(x, y)?;
+                    a.mov(out, y)?;
+                    if op == Op::Less {
+                        a.cmovl(out, x)?;
+                    } else {
+                        a.cmovg(out, x)?;
+                    }
+                    return Ok(true);
+                }
+                let (l, r) = complex_first(&p.nodes, l, r);
                 if !expression(
                     a,
                     p,
@@ -301,12 +317,7 @@ fn expression(
                     _ if expression(a, p, r, rest, [false; 2], budget)? => rest[0],
                     _ => return Ok(false),
                 };
-                // For a plain min/max, compare the incoming arguments in parallel with MOV.
-                let lhs = match p.nodes[l] {
-                    Node::Arg(i) if i < INT.len() => INT[i],
-                    _ => out,
-                };
-                a.cmp(lhs, rhs)?;
+                a.cmp(out, rhs)?;
                 if op == Op::Less {
                     a.cmovg(out, rhs)?;
                 } else {

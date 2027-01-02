@@ -78,6 +78,8 @@ pub(super) fn emit(
         return Ok(true);
     }
 
+    let [constant, linear, leading] = p.full;
+    let split = matches!(leading.unsigned_abs(), 1 | 2 | 4 | 8);
     // Only relocate an input if MUL would clobber it.
     let input = if x == edx {
         a.mov(r9d, x)?;
@@ -85,6 +87,7 @@ pub(super) fn emit(
     } else {
         x
     };
+    let mut partial = a.create_label();
     a.mov(r8, n)?;
     if period.is_power_of_two() {
         a.mov(rdx, n)?;
@@ -96,8 +99,10 @@ pub(super) fn emit(
         };
         // A partial first period uses row n with quotient zero. Compare
         // the entire usize before using n directly as a table index.
-        let mut partial = a.create_label();
-        a.xor(edx, edx)?;
+        // With separate polynomials the entire q*P(x) term vanishes.
+        // Otherwise just supply a zero quotient for Horner evaluation.
+        let zero = if split { r10d } else { edx };
+        a.xor(zero, zero)?;
         a.cmp(r8, period as i32)?;
         a.jb(partial)?;
         a.mov(rax, magic)?;
@@ -128,11 +133,10 @@ pub(super) fn emit(
             }
             a.sub(r8d, eax)?;
         }
-        a.set_label(&mut partial)?;
     }
     let mut rows = a.create_label();
-    // Reserve four signed fields per row. Narrow rows fit more residues
-    // per cache line and use the scale field of an x86 addressing mode.
+    // Small signed coefficients fit four to a word. For larger
+    // coefficients, use dense columns when evaluating a separate prefix.
     let width = if p.rows.iter().flatten().all(|&c| i8::try_from(c).is_ok()) {
         1
     } else if p.rows.iter().flatten().all(|&c| i16::try_from(c).is_ok()) {
@@ -140,10 +144,7 @@ pub(super) fn emit(
     } else {
         4
     };
-    if width == 4 {
-        a.shl(r8, 4)?;
-    }
-    a.lea(r11, ptr(rows))?;
+    let columns = split && width > 1;
     // Horner evaluation using the low word of the quotient. The original
     // length has been consumed and a spare volatile register is available.
     let tmp = if input == r9d { ecx } else { r9d };
@@ -155,8 +156,7 @@ pub(super) fn emit(
     // q*P(x) + prefix[r](x). When the leading coefficient is a
     // signed LEA scale, evaluating P separately costs one multiply
     // before scaling by q. The prefix no longer depends on q*P.
-    let [constant, linear, leading] = p.full;
-    if matches!(leading.unsigned_abs(), 1 | 2 | 4 | 8) && width < 4 {
+    if split {
         let negative = leading < 0;
         let signed = |v: i32| if negative { v.wrapping_neg() } else { v };
         let wide = if x == edx { r9 } else { INPUT[arg] };
@@ -171,13 +171,31 @@ pub(super) fn emit(
             a.add(r10d, signed(constant))?;
         }
         a.imul_2(r10d, edx)?;
-        load(a, eax, 2)?;
-        a.imul_2(eax, input)?;
-        load(a, tmp, 1)?;
-        a.add(eax, tmp)?;
-        a.imul_2(eax, input)?;
-        load(a, tmp, 0)?;
-        if negative {
+    }
+    a.set_label(&mut partial)?;
+    if !columns && width == 4 {
+        a.shl(r8, 4)?;
+    }
+    a.lea(r11, ptr(rows))?;
+    if split {
+        if columns {
+            // Dense columns allow the prefix coefficients to feed IMUL
+            // and ADD directly, without separate sign-extending loads.
+            let field = |k: i32| dword_ptr(r11 + r8 * 4 + 4 * period as i32 * k);
+            a.mov(eax, input)?;
+            a.imul_2(eax, field(2))?;
+            a.add(eax, field(1))?;
+            a.imul_2(eax, input)?;
+            a.mov(tmp, field(0))?;
+        } else {
+            load(a, eax, 2)?;
+            a.imul_2(eax, input)?;
+            load(a, tmp, 1)?;
+            a.add(eax, tmp)?;
+            a.imul_2(eax, input)?;
+            load(a, tmp, 0)?;
+        }
+        if leading < 0 {
             a.sub(tmp, r10d)?;
         } else {
             a.add(tmp, r10d)?;
@@ -228,6 +246,13 @@ pub(super) fn emit(
     }
     a.ret()?;
     a.set_label(&mut rows)?;
+    if columns {
+        for k in 0..3 {
+            let data: Vec<u8> = p.rows.iter().flat_map(|row| row[k].to_le_bytes()).collect();
+            a.db(&data)?;
+        }
+        return Ok(true);
+    }
     let mut table = Vec::with_capacity(period * 4 * width);
     for &[c, b, x] in &p.rows {
         for field in [c, b, x, 0] {

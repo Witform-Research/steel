@@ -2,6 +2,7 @@
 //! DAG backwards so two uses of a shared value accumulate before its visit.
 use super::*;
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Form {
     pub(super) bias: i32,
     coeffs: [i32; INT.len()],
@@ -10,6 +11,61 @@ pub(super) struct Form {
 impl Form {
     pub(super) fn collect(p: &Plan, root: Id) -> Option<Self> {
         let weights = super::super::linear_weights(&p.nodes, root)?;
+        Self::from_weights(p, weights)
+    }
+
+    // An inlined expression can include multiple selections on the same
+    // inputs. Calculate the entire affine expression for each outcome.
+    // Only scalar, total DAGs get here. Any unresolved condition or
+    // nonlinear term with a nonzero weight rejects the transformation.
+    pub(super) fn conditional(p: &Plan, root: Id) -> Option<(Id, Self, Self)> {
+        let nodes = &p.nodes;
+        let weights = super::super::linear_weights(nodes, root)?;
+        // Prefer the non-extremum predicate. For min/max only, the choice
+        // at equality is immaterial, even for reversed operands.
+        let c = weights
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &w)| {
+                if w == 0 {
+                    return None;
+                }
+                let Node::Select(c, t, f) = nodes[id] else {
+                    return None;
+                };
+                Some((super::super::ordered_operands(nodes, c, t, f).is_some(), c))
+            })
+            .min()?
+            .1;
+        let Node::Binary(op, l, r) = nodes[c] else {
+            return None;
+        };
+        let arm = |taken: bool| {
+            let weights = super::super::linear_weights_with(nodes, root, |other, t, f| {
+                if other == c {
+                    return Some(if taken { t } else { f });
+                }
+                let (order, a, b) = super::super::ordered_operands(nodes, other, t, f)?;
+                if (a, b) != (l, r) && (a, b) != (r, l) {
+                    return None;
+                }
+                let left_lower = match op {
+                    Op::Less | Op::LessEqual => taken,
+                    Op::Greater | Op::GreaterEqual => !taken,
+                    _ => return None,
+                };
+                Some(if left_lower == (order == Op::Less) {
+                    l
+                } else {
+                    r
+                })
+            })?;
+            Self::from_weights(p, weights)
+        };
+        Some((c, arm(true)?, arm(false)?))
+    }
+
+    fn from_weights(p: &Plan, weights: [i32; super::super::MAX_NODES]) -> Option<Self> {
         let mut result = Self {
             bias: 0,
             coeffs: [0; INT.len()],

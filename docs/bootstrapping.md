@@ -1,10 +1,22 @@
 # Steel bootstrapping plan
 
-The compiler is intended to move from the Rust Stage 0 implementation to a self-hosted Stage 1 and then Stage 2. Stage 0 currently builds the core language subset through `steel-cli` and `steel-codegen`. The procedure below defines the future self-hosting workflow.
+The compiler is intended to move from the Rust Stage 0 implementation to a self-hosted Stage 1 and then Stage 2. Stage 0 currently builds the core language subset through `steel-cli` and `steel-codegen`, including native and WASI output. The procedure below defines the future self-hosting workflow.
+
+## Starting with Stage 0
+
+The [identifier scanner](../crates/steel-cli/tests/fixtures/identifier.stl) implements the [lexer's ASCII identifier rule](../crates/steel-lexer/src/lib.rs) in Steel. Its input is a borrowed byte slice and an offset. Returning an offset avoids escaping a local borrow. The scanner reads no files and requires no capabilities. Run `cargo test -p steel-cli --test e2e structured_programs_run_on_both_targets` to build it for native and Wasm at two optimization levels. The test executes the results when the local linker and Node are available. The sample covers empty input, a non-ASCII byte, a digit at the start, and offsets at and beyond the end.
+
+Suggested milestones before building the full compiler in Steel are listed below. Performance comparisons can continue independently.
+
+1. Start a pure core library with byte classification, checked cursor operations and ranges. Compare token kinds and byte spans with the Rust lexer on valid and malformed sources. Keep source loading in the host at first.
+2. Give the parser bounded storage for tokens, diagnostics and syntax nodes. Use indices into owned storage, return an error when capacity is exhausted and test malformed and deeply nested input.
+3. Define how to compose multiple source files and how a compiler process reads arguments and opens input and output files under explicit permissions. Keep file access outside the pure frontend.
+4. Port type checking, lowering and one target. Compare diagnostics and program behavior with Stage 0. Measure compilation time, peak memory and emitted code on these programs alongside the kernel benchmarks.
+5. Implement deterministic output and the compiler entry point, then run the stage comparisons below. Identical compiler binaries alone cannot establish source-level correctness.
 
 ## Stages
 
-1. **Stage 0 (`stl0`)** is the Rust compiler. It compiles the Steel compiler sources in `bootstrap/steel/` into a native `stl1` executable. The same stage will later be able to emit `wasm32-wasip1` modules.
+1. **Stage 0 (`stl0`)** is the Rust compiler. Its future bootstrap role is to compile the Steel sources in `bootstrap/steel/` into a native `stl1` executable.
 2. **Stage 1 (`stl1`)** is that output binary. Its complete compiler implementation must use only the documented Steel v0.1 subset and the bootstrap runtime subset. It compiles the same sources to create `stl2`.
 3. **Stage 2 (`stl2`)** is the Stage 1 output. It recompiles the same compiler sources into `stl3` for a second-generation self-host check.
 

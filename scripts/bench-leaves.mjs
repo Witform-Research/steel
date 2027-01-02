@@ -23,8 +23,24 @@ fn cycle4(seed:i32, n:usize)->i32 {
     while i<n { total=total+a[i%4]; i=i+1; }
     total
 }
+fn mixed(seed:i32,n:usize)->i32 {
+    let a=[3,seed,12]; let b=[seed,4,11,seed-1,2];
+    let mut i:usize=0; let mut total:i32=0;
+    while i<n { total=total-a[i%3]*b[i%5]; i=i+1; }
+    total
+}
 `;
+const decisions = {
+    credit: 'add(score(x,y),smaller(x,y))',
+    reverse_credit: 'add(smaller(y,x),score(x,y))',
+    recover: 'add(score(x,y),y)',
+    low_twice: 'add(smaller(x,y),smaller(y,x))',
+};
+const wrappers = p => Object.entries(decisions).map(([name, expr]) =>
+    `fn ${p}_${name}(x:i32,y:i32)->i32 { ${expr.replace(/(score|add|smaller)\(/g,p+'_$1(')} }`
+).join('\n');
 const composed = p => `
+${wrappers(p)}
 fn ${p}_capped(x:i32,y:i32,z:i32)->i32 { ${p}_smaller(${p}_add(x,y),z) }
 fn ${p}_bounded(x:i32,y:i32,z:i32)->i32 { ${p}_smaller(${p}_score(x,y),z) }
 fn ${p}_pair(x:i32,y:i32)->i32 {
@@ -58,6 +74,26 @@ const rust = abi + scalars.replaceAll('fn ', '#[unsafe(no_mangle)] pub extern "C
 #[unsafe(no_mangle)] pub extern "C" fn rust_pair(x:i32,y:i32)->i32 {rust_add(rust_smaller(x,y),x.max(y))}
 #[unsafe(no_mangle)] pub extern "C" fn rust_cycle4(seed:i32,n:usize)->i32 {
     seed*(n as i32)+2*((n/4) as i32)+i32::from(n%4==2)
+}
+${wrappers('rust').replaceAll('fn ', '#[unsafe(no_mangle)] pub extern "C" fn ')}
+// Same closed form as the matrix. Generate coefficients at compile time.
+const ROWS:[[i32;3];16]={
+    let mut rows=[[0;3];16];
+    let mut i=0;
+    while i<15 {
+        let (a,b)=[(3,0),(0,1),(12,0)][i%3];
+        let (c,d)=[(0,1),(4,0),(11,0),(-1,1),(2,0)][i%5];
+        let [u,v,w]=rows[i];
+        rows[i+1]=[u-a*c,v-a*d-b*c,w-b*d];
+        i+=1;
+    }
+    rows
+};
+#[unsafe(no_mangle)] pub extern "C" fn rust_mixed(x:i32,n:usize)->i32 {
+    let [a,b,c]=ROWS[n%15];
+    let [d,e,f]=ROWS[15];
+    let q=(n/15) as i32;
+    ((c+q*f)*x+(b+q*e))*x+(a+q*d)
 }`;
 
 const driver = abi + `
@@ -73,6 +109,8 @@ unsafe extern "C" {
     fn ${p}_bounded(x:i32,y:i32,z:i32)->i32;
     ${names.map(k => 'fn '+p+'_'+k+'(x:i32,y:i32)->i32;').join('\n    ')}
     fn ${p}_pair(x:i32,y:i32)->i32;
+    ${Object.keys(decisions).map(k => 'fn '+p+'_'+k+'(x:i32,y:i32)->i32;').join('\n    ')}
+    fn ${p}_mixed(x:i32,n:usize)->i32;
     fn ${p}_cycle4(x:i32,n:usize)->i32;`).join('\n')}
 }
 const N:usize=${all.length};
@@ -89,6 +127,10 @@ const AFFINE: [(&str, [unsafe extern "C" fn(i32,i32)->i32;N]); ${names.length}] 
 ];
 const PAIR:[unsafe extern "C" fn(i32,i32)->i32;N]=[${all.map(p => p+'_pair')}];
 const CYCLE:[unsafe extern "C" fn(i32,usize)->i32;N]=[${all.map(p => p+'_cycle4')}];
+const MIXED:[unsafe extern "C" fn(i32,usize)->i32;N]=[${all.map(p => p+'_mixed')}];
+const DECISIONS: [(&str, [unsafe extern "C" fn(i32,i32)->i32;N]); ${Object.keys(decisions).length}] = [
+    ${Object.keys(decisions).map(k => '("'+k+'",['+all.map(p => p+'_'+k)+'])').join(',\n    ')}
+];
 
 fn bench<F:Copy>(name:&str, ops:[F;N], count:i32, call:impl Fn(F,i32)->i32) {
     let mut samples = [const {Vec::new()};N];
@@ -175,6 +217,14 @@ fn main() {
             for f in ops {assert_eq!(unsafe{f(x,y)},expected);}
         }
         for f in PAIR {assert_eq!(unsafe{f(x,y)},x.wrapping_add(y));}
+        for (_,ops) in DECISIONS {
+            let expected = unsafe{ops[N-1](x,y)};
+            for f in ops {assert_eq!(unsafe{f(x,y)},expected);}
+        }
+        for n in [state as usize,i32::MAX as usize, (state as usize) & 0x7fffffff] {
+            let expected=unsafe{MIXED[N-1](x,n)};
+            for f in MIXED {assert_eq!(unsafe{f(x,n)},expected);}
+        }
         for f in CYCLE {let n=state as usize; assert_eq!(unsafe{f(x,n)},x*(n as i32)+2*((n/4) as i32)+i32::from(n%4==2));}
     }
     for n in [4,64,4096,65536] {
@@ -192,6 +242,13 @@ fn main() {
         bench(name,ops,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)))});
     }
     bench("score varying",SCORE,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)))});
+    for (name,ops) in DECISIONS {
+        bench(name,ops,2000000,|f,i|unsafe{f(i,black_box(i.wrapping_mul(1640531513)))});
+    }
+    for n in [4,64,4096,65536,usize::MAX] {
+        bench(&format!("mixed {n}"),MIXED,2000000,|f,i|unsafe{f(i,black_box(n))});
+    }
+    bench("mixed varying",MIXED,2000000,|f,i|unsafe{f(i,black_box(i as usize))});
 }
 `;
 

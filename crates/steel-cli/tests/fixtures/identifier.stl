@@ -1,0 +1,31 @@
+// Bootstrap smoke test for the ASCII identifier rule in steel-lexer.
+fn identifier_start(c: u8) -> bool {
+    c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// Return the exclusive byte offset. Leave the cursor unchanged on a miss.
+fn identifier_end(src: &[u8], start: usize) -> usize {
+    if start >= src.len() || !identifier_start(src[start]) { return start; }
+    let mut end: usize = start + 1;
+    while end < src.len() {
+        let c = src[end];
+        if !identifier_start(c) && (c < 48 || c > 57) { break; }
+        end = end + 1;
+    }
+    end
+}
+
+fn main() -> i32 {
+    // "a_3 XY", one non-ASCII byte and "_9".
+    let bytes: [u8; 9] = [97, 95, 51, 32, 88, 89, 255, 95, 57];
+    let src = bytes[..];
+    if identifier_end(src, 0) != 3 { return 1; }
+    if identifier_end(src, 2) != 2 { return 2; }
+    if identifier_end(src, 4) != 6 { return 3; }
+    if identifier_end(src, 6) != 6 { return 4; }
+    if identifier_end(src, 7) != 9 { return 5; }
+    if identifier_end(src, 9) != 9 { return 6; }
+    if identifier_end(src, 10) != 10 { return 7; }
+    if identifier_end(bytes[0..0], 0) != 0 { return 8; }
+    0
+}

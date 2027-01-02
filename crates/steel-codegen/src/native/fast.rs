@@ -23,6 +23,14 @@ const MAX_NODES: usize = 96;
 // definition order. Each shared value receives all uses before its turn.
 // Nonlinear terms stay opaque. Checked inputs are tracked independently.
 fn linear_weights(nodes: &[Node], root: Id) -> Option<[i32; MAX_NODES]> {
+    linear_weights_with(nodes, root, |_, _, _| None)
+}
+
+fn linear_weights_with(
+    nodes: &[Node],
+    root: Id,
+    select: impl Fn(Id, Id, Id) -> Option<Id>,
+) -> Option<[i32; MAX_NODES]> {
     let nodes = nodes.get(..=root)?;
     let mut weights = [0i32; MAX_NODES];
     *weights.get_mut(root)? = 1;
@@ -44,6 +52,10 @@ fn linear_weights(nodes: &[Node], root: Id) -> Option<[i32; MAX_NODES]> {
                     _ => continue,
                 };
                 weights[v] = weights[v].wrapping_add(w.wrapping_mul(k));
+            }
+            Node::Select(c, t, f) => {
+                let Some(arm) = select(c, t, f) else { continue };
+                weights[arm] = weights[arm].wrapping_add(w);
             }
             Node::Const(0) => {}
             _ => continue,
@@ -286,14 +298,19 @@ impl Analysis<'_> {
             };
             v
         };
-        // min(u,v) + max(u,v) is a permutation of u + v, even if it wraps.
-        let result = if op == Op::Add
-            && let Some((first, u, v)) = extremum(&self.nodes, left)
+        // Two extrema over the same pair either select the same
+        // value or permute the operands, even when their sum wraps.
+        let result = if let Some((first, u, v)) = extremum(&self.nodes, left)
             && let Some((second, p, q)) = extremum(&self.nodes, common)
-            && first != second
             && ((u, v) == (p, q) || (u, v) == (q, p))
+            && matches!(op, Op::Add | Op::Multiply | Op::Subtract)
+            && (first == second || op != Op::Subtract)
         {
-            Node::Binary(Op::Add, u, v)
+            if first == second {
+                Node::Binary(op, left, left)
+            } else {
+                Node::Binary(op, u, v)
+            }
         } else if matches!(op, Op::Less | Op::Greater) {
             let Sym::Expr(cmp) = self.node(Node::Binary(op, left, common))? else {
                 return None;
