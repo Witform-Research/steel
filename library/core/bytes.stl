@@ -1,0 +1,38 @@
+enum ByteOption { Some(u8), None }
+struct ByteCursor { offset: usize }
+
+fn bytes_get(data: &[u8], at: usize) -> ByteOption {
+    if at < data.len() { ByteOption::Some(data[at]) } else { ByteOption::None }
+}
+
+// Only the offset is stored. The caller retains ownership of the data.
+fn bytes_next(data: &[u8], cursor: &mut ByteCursor) -> ByteOption {
+    let at = cursor.offset;
+    if at >= data.len() { return ByteOption::None; }
+    cursor.offset = at + 1;
+    ByteOption::Some(data[at])
+}
+
+fn bytes_starts_with(data: &[u8], prefix: &[u8]) -> bool {
+    if prefix.len() > data.len() { return false; }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        if data[i] != prefix[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && bytes_starts_with(left, right)
+}
+
+// The exclusive end is the sentinel for a missing byte.
+fn bytes_find(data: &[u8], start: usize, needle: u8) -> usize {
+    let mut i = start;
+    while i < data.len() {
+        if data[i] == needle { return i; }
+        i = i + 1;
+    }
+    data.len()
+}

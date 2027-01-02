@@ -1,0 +1,26 @@
+use core::ascii;
+use core::bytes;
+use core::utf8;
+use core::num;
+
+// "id=42": find the separator and parse the borrowed suffix.
+fn main() -> i32 {
+    let src = "id=42";
+    let valid = match utf8_validate(src) {
+        Utf8Result::Valid(n) => n == src.len(),
+        Utf8Result::Invalid(_) => false,
+    };
+    if !valid { return 1; }
+    let mut cursor = ByteCursor { offset: 0 };
+    let first = match bytes_next(src, &mut cursor) {
+        ByteOption::Some(c) => ascii_identifier_start(c),
+        ByteOption::None => false,
+    };
+    if !first { return 2; }
+    let split = bytes_find(src, cursor.offset, 61);
+    if split == src.len() { return 3; }
+    match parse_i32(src[split + 1..]) {
+        I32Result::Value(value) => value,
+        _ => 4,
+    }
+}

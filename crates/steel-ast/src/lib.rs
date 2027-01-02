@@ -133,6 +133,7 @@ pub enum PatternKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExpressionKind {
     Integer(i64),
+    Text(Vec<u8>),
     Boolean(bool),
     Name(Symbol),
     Unary {
@@ -366,7 +367,10 @@ pub trait Visitor {
                 self.visit_expression(target);
                 self.visit_expression(value);
             }
-            ExpressionKind::Integer(_) | ExpressionKind::Boolean(_) | ExpressionKind::Name(_) => {}
+            ExpressionKind::Integer(_)
+            | ExpressionKind::Text(_)
+            | ExpressionKind::Boolean(_)
+            | ExpressionKind::Name(_) => {}
         }
     }
 }

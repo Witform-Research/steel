@@ -1,0 +1,18 @@
+// Classification and case conversion are defined for every byte.
+fn ascii_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+fn ascii_lower(c: u8) -> bool { c >= 97 && c <= 122 }
+fn ascii_upper(c: u8) -> bool { c >= 65 && c <= 90 }
+fn ascii_alpha(c: u8) -> bool { ascii_lower(c) || ascii_upper(c) }
+fn ascii_identifier_start(c: u8) -> bool { c == 95 || ascii_alpha(c) }
+fn ascii_identifier_continue(c: u8) -> bool { ascii_identifier_start(c) || ascii_digit(c) }
+
+// Include vertical tab, as required by the Stage 0 whitespace rule.
+fn ascii_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+fn ascii_to_lower(c: u8) -> u8 {
+    if ascii_upper(c) { c + 32 } else { c }
+}
+
+fn ascii_to_upper(c: u8) -> u8 {
+    if ascii_lower(c) { c - 32 } else { c }
+}

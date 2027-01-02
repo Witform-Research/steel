@@ -1,0 +1,6 @@
+win32 x64 12th Gen Intel(R) Core(TM) i5-12450HX v24.16.0 Wasm -O3 batch first
+source            bytes   events   stream_us    batch_us   saved
+lexer              8217     1873      633.16      451.85 28.6%
+core               5357     1353      342.54      365.71 -6.8%
+lexer x32        262944    59936    16813.35    14621.80 13.0%
+unicode          102400    28672     8012.95     6795.35 15.2%

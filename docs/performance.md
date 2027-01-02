@@ -17,6 +17,21 @@ node scripts/bench-check.mjs target/debug/stl
 
 Use `target/debug/stl.exe` on Windows. The native benchmark can take an optional path to an earlier release build of `stl` as its first argument. The check benchmark accepts one or more compiler paths in the same build profile. Both scripts rotate invocation order, discard warmup and print raw samples. Run on an otherwise idle machine. Treat cross-run comparisons cautiously as system load and CPU frequency varied substantially here.
 
+## Stage 1 lexer throughput
+
+Run `cargo build --release -p steel-cli`, then `node scripts/bench-bootstrap.mjs` and `node scripts/bench-bootstrap.mjs --reverse`. The streaming path materializes every token in JavaScript. The batch path returns counts from the same Steel lexer in Wasm and lets the host request detailed spans on errors. Both timings include copying the input and validating UTF-8. The benchmark checks event counts and rejects errors, excludes compilation and file I/O, and measures valid input only. Each run alternates order and reports median time per file over 14 passes after four warmups.
+
+On Windows x64, Node v24.16.0, i5-12450HX pinned to logical CPU 2, Wasm `-O3`, the reduction in elapsed time relative to streaming was as follows.
+
+| Input | Bytes | [Stream first](benchmarks/lexer1-windows.txt) | [Batch first](benchmarks/lexer2-windows.txt) |
+| --- | ---: | ---: | ---: |
+| Lexer source | 8,217 | 3.5% | 28.6% |
+| Core modules | 5,357 | 5.3% | -6.8% |
+| Lexer source × 32 | 262,944 | 18.5% | 13.0% |
+| Unicode and comments | 102,400 | 5.5% | 15.2% |
+
+These runs measure the cost of crossing the host boundary for each token. The small Core input changed direction between runs. The largest file took 13.0–18.5% less time in batch mode. This experiment makes no comparison with the Rust lexer or with the 40 generated-code benchmarks. Source byte counts can vary with checkout line endings.
+
 ## Combined comparisons and periodic prefixes
 
 The [scalar selector](ir-spec.md#arithmetic-in-a-scalar-selection) follows one comparison through an inlined arithmetic expression. In the Windows x86-64 object, `add(score(x,y),smaller(x,y))` fell from 12 instructions (32 bytes) to four (9 bytes) including the return. The final body computes `4*x+y` and `x-y`, selecting the latter from the signed flags of the subtraction. A reversed minimum uses the same lowering. The native tests check the instruction sequences and compare exported functions with wrapping arithmetic on extreme and pseudorandom inputs.

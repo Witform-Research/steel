@@ -591,6 +591,7 @@ fn structured_programs_run_on_both_targets() {
         ("slice_sum.stl", 42),
         ("periodic.stl", 42),
         ("identifier.stl", 0),
+        ("core.stl", 0),
     ] {
         successful(cli().arg("check").arg(fixture(name)));
         for level in ["-O0", "-O2"] {

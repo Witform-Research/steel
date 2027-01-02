@@ -263,6 +263,8 @@ pub enum HirExpressionKind {
         arms: Vec<HirMatchArm>,
     },
     ArrayLit(Vec<ExprId>),
+    /// Backing storage of a read-only UTF-8 literal, including empty literals.
+    Utf8Bytes(Vec<ExprId>),
     Len(ExprId),
     Index {
         base: ExprId,
@@ -703,6 +705,23 @@ impl<'a> Lowerer<'a> {
     fn lower_expression(&mut self, expression: &steel_ast::Expression) -> Option<ExprId> {
         let kind = match &expression.kind {
             ExpressionKind::Integer(value) => HirExpressionKind::Integer(*value),
+            ExpressionKind::Text(bytes) => {
+                let values = bytes
+                    .iter()
+                    .map(|&b| {
+                        self.push_expression(
+                            HirExpressionKind::Integer(i64::from(b)),
+                            expression.span,
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let expr =
+                    self.push_expression(HirExpressionKind::Utf8Bytes(values), expression.span)?;
+                HirExpressionKind::Ref {
+                    mutable: false,
+                    expr,
+                }
+            }
             ExpressionKind::Boolean(value) => HirExpressionKind::Boolean(*value),
             ExpressionKind::Name(name) => {
                 let local = self

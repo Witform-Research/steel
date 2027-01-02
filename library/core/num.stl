@@ -1,0 +1,31 @@
+enum I32Result { Value(i32), Empty, Invalid(usize), Overflow(usize) }
+
+// Parse a signed decimal integer with optional + or -. Report the first
+// invalid byte or the digit that would overflow the signed result.
+fn parse_i32(text: &[u8]) -> I32Result {
+    if text.len() == 0 { return I32Result::Empty; }
+    let negative = text[0] == 45;
+    let mut at: usize = 0;
+    if negative || text[0] == 43 { at = 1; }
+    if at == text.len() { return I32Result::Invalid(at); }
+    // Accumulate negatively so the minimum i32 is representable.
+    let mut value: i32 = 0;
+    let last = if negative { 8 } else { 7 };
+    while at < text.len() {
+        let digit = match text[at] {
+            48 => 0, 49 => 1, 50 => 2, 51 => 3, 52 => 4,
+            53 => 5, 54 => 6, 55 => 7, 56 => 8, 57 => 9,
+            _ => -1,
+        };
+        if digit < 0 { return I32Result::Invalid(at); }
+        if value < -214748364 || (value == -214748364 && digit > last) {
+            return I32Result::Overflow(at);
+        }
+        value = value * 10 - digit;
+        at = at + 1;
+    }
+    if negative { I32Result::Value(value) } else { I32Result::Value(-value) }
+}
+
+fn i32_min(x: i32, y: i32) -> i32 { if x < y { x } else { y } }
+fn i32_max(x: i32, y: i32) -> i32 { if x > y { x } else { y } }

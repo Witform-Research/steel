@@ -671,7 +671,9 @@ impl<'a> FunctionLowerer<'a> {
             HirExpressionKind::Match { scrutinee, arms } => {
                 self.lower_match(scrutinee, &arms, ty, span)
             }
-            HirExpressionKind::ArrayLit(elements) => self.array_init(&elements, ty, span),
+            HirExpressionKind::ArrayLit(elements) | HirExpressionKind::Utf8Bytes(elements) => {
+                self.array_init(&elements, ty, span)
+            }
             HirExpressionKind::Index { base, index } => {
                 let ptr = self.index_addr(base, index, span)?;
                 self.load(ptr, ty, span)

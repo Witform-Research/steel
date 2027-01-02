@@ -965,7 +965,7 @@ impl<'a> Checker<'a> {
                     self.place_origin(*base)
                 }
             }
-            HirExpressionKind::ArrayLit(_) => self
+            HirExpressionKind::ArrayLit(_) | HirExpressionKind::Utf8Bytes(_) => self
                 .expression_origins
                 .get(id.0 as usize)
                 .copied()
@@ -1272,7 +1272,7 @@ impl<'a> Checker<'a> {
             HirExpressionKind::Match { scrutinee, arms } => {
                 self.check_match(scrutinee, &arms, expected, expression.span)
             }
-            HirExpressionKind::ArrayLit(elements) => {
+            HirExpressionKind::ArrayLit(elements) | HirExpressionKind::Utf8Bytes(elements) => {
                 if let Some(slot) = self.expression_origins.get_mut(id.0 as usize) {
                     *slot = Some(self.scope_depth);
                 }
@@ -1401,6 +1401,10 @@ impl<'a> Checker<'a> {
             }
             HirExpressionKind::Ref { mutable, expr } => {
                 let hint = match (expected, self.hir.expression(expr).map(|e| &e.kind)) {
+                    (_, Some(HirExpressionKind::Utf8Bytes(values))) => Some(Type::Array {
+                        elem: ElementId::Value(TypeId::U8),
+                        len: values.len(),
+                    }),
                     (Some(Type::Slice { elem }), Some(HirExpressionKind::ArrayLit(values))) => {
                         Some(Type::Array {
                             elem,

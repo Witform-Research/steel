@@ -5,7 +5,8 @@ This document describes the Stage 0 subset and planned v0.1 additions. EBNF repe
 ## Core grammar implemented in Stage 0
 
 ```ebnf
-program          = { function | struct-declaration | enum-declaration } , EOF ;
+program          = { core-import } , { function | struct-declaration | enum-declaration } , EOF ;
+core-import      = "use" , "core" , "::" , ( "ascii" | "bytes" | "utf8" | "num" ) , ";" ;
 enum-declaration = "enum" , identifier , "{" , variant , { "," , variant } , [ "," ] , "}" ;
 variant          = identifier , [ "(" , type , ")" ] ;
 struct-declaration = "struct" , identifier , "{" , [ fields ] , "}" ;
@@ -39,7 +40,7 @@ postfix          = primary , { call-suffix | "." , identifier | subscript } ;
 subscript        = "[" , (expression | [ expression ] , ".." , [ expression ] ) , "]" ;
 call-suffix      = "(" , [ arguments ] , ")" ;
 arguments        = expression , { "," , expression } , [ "," ] ;
-primary          = integer | boolean | identifier | "(" , expression , ")"
+primary          = integer | boolean | text | identifier | "(" , expression , ")"
                  | block | if-expression | while-expression | loop-expression
                  | struct-expression | match-expression | constructor
                  | "[" , [ arguments ] , "]" ;
@@ -55,9 +56,14 @@ struct-expression = identifier , "{" , [ field-values ] , "}" ;
 field-values     = field-value , { "," , field-value } , [ "," ] ;
 field-value      = identifier , [ ":" , expression ] ;
 boolean          = "true" | "false" ;
+text             = '"' , { text-character | escape } , '"' ;
+text-character   = ? Unicode scalar other than double quote, backslash, CR or LF ? ;
+escape           = '\' , ( '"' | '\' | 'n' | 'r' | 't' | '0' ) ;
 integer          = digit , { digit | "_" } ;
 identifier       = ( letter | "_" ) , { letter | digit | "_" } ;
 ```
+
+The import prefix and UTF-8 text literal limits are specified in [Steel Core](core.md). Text literal tokens preserve their original spelling for diagnostics. Decoding happens in the parser.
 
 A comma may be omitted after a block arm. An underscore discards the whole value or the payload in `Token::Number(_)`. Array and slice lengths are available as `.len` and `.len()`. Calls, indexing and field access bind more tightly than unary operators. Binary operators are left associative and assignment is right associative. A block's final expression without `;` is its tail value. Block expressions may also appear as statements without a semicolon. Struct literals in `if`, `while` and `match` inputs require parentheses to distinguish them from the following block.
 
@@ -107,5 +113,4 @@ struct-expression = path , "{" , [ field-value , { "," , field-value } , [ "," ]
 field-value      = identifier , ":" , expression | identifier ;
 ```
 
-The full lexer also recognizes decimal floating literals, character/string literals, `::`, `=>`, and `|`. Float and character lexical forms are decimal IEEE-754 `f64` and one Unicode scalar value respectively; escape syntax will be defined with their lexer implementation. `match` must cover every enum variant or include `_`. The parser will reject duplicate/unreachable arms as a semantic check, not a grammar check.
-
+The full lexer also recognizes decimal floating literals, character literals, `::`, `=>`, and `|`. Float and character lexical forms are decimal IEEE-754 `f64` and one Unicode scalar value respectively. `match` must cover every enum variant or include `_`. The parser will reject duplicate/unreachable arms as a semantic check, not a grammar check.

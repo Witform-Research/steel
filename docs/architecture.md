@@ -40,6 +40,8 @@ The type system also recognizes `FsReadCap`, `FsWriteCap`, `NetCap`, `EnvCap` an
 
 ## Frontend and layouts
 
+[Steel Core](core.md) is bundled as Steel source in the parser. A bounded prefix of explicit `use core::...` declarations selects from four embedded modules before parsing the combined token stream. Module lexemes retain their static storage and the caller's tokens keep their original byte offsets. UTF-8 literals lower to a typed byte array borrowed as a shared slice. They use the existing MIR array initializer, guard and lifetime rules on both targets.
+
 The parser supports `if` with chained `else if`, `while`, `loop`, `break` with an optional value, `continue`, mutable bindings and parameters, named struct literals, field access, references and assignment. Struct literals in conditions can be parenthesized to distinguish them from the following block.
 
 Enums support unit variants and one typed payload per variant. `match` evaluates its input once. Each arm introduces a fresh binding scope and can produce a value or diverge. All returning arms agree on a type. Enums require all variants, booleans require both literals, and a catch-all binding or `_` covers every remaining case. Integer matches require a catch-all. Uncovered variants produce `E2025` with their names. Patterns after a catch-all and repeated literals or variants are rejected.
@@ -108,4 +110,4 @@ Exit status 0 indicates success, 1 indicates compilation, I/O or linking failure
 
 For reproducible compilation and execution measurements see [benchmarks](performance.md).
 
-Stage 1 and Stage 2 bootstrapping remain planned. See [bootstrapping](bootstrapping.md).
+The first [bootstrap component](bootstrapping.md) is an import-free lexer written in Steel and compiled to Wasm by Stage 0. The production compiler still uses its Rust frontend.

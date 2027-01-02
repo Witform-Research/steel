@@ -1,0 +1,219 @@
+// Stage 1 lexer. Offsets are half-open byte positions in the caller's slice.
+use core::ascii;
+use core::bytes;
+use core::utf8;
+
+enum TokenKind {
+    Identifier, Integer, Fn, Let, Mut, Return, True, False, If, Struct,
+    Enum, Match, Else, While, Loop, Break, Continue, Unsafe,
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket, Comma, Colon,
+    Semicolon, Arrow, FatArrow, ColonColon, DotDot, Plus, Minus, Star,
+    Slash, Percent, Bang, Equal, EqualEqual, BangEqual, Less, LessEqual,
+    Greater, GreaterEqual, AndAnd, OrOr, Ampersand, Dot, Text, Eof,
+    Unexpected, Unterminated, UnclosedText, BadEscape, InvalidUtf8,
+}
+
+struct Token { kind: TokenKind, start: usize, end: usize }
+
+fn lex_token(kind: TokenKind, start: usize, end: usize) -> Token {
+    Token { kind: kind, start: start, end: end }
+}
+
+// Dispatch on length and initial byte before testing an exact spelling.
+fn lex_word(w: &[u8]) -> TokenKind {
+    if w.len() == 2 {
+        if w[0] == 102 && bytes_equal(w, "fn") { return TokenKind::Fn; }
+        if w[0] == 105 && bytes_equal(w, "if") { return TokenKind::If; }
+    }
+    if w.len() == 3 {
+        if w[0] == 108 && bytes_equal(w, "let") { return TokenKind::Let; }
+        if w[0] == 109 && bytes_equal(w, "mut") { return TokenKind::Mut; }
+    }
+    if w.len() == 4 {
+        if w[0] == 116 && bytes_equal(w, "true") { return TokenKind::True; }
+        if w[0] == 101 && bytes_equal(w, "enum") { return TokenKind::Enum; }
+        if w[0] == 101 && bytes_equal(w, "else") { return TokenKind::Else; }
+        if w[0] == 108 && bytes_equal(w, "loop") { return TokenKind::Loop; }
+    }
+    if w.len() == 5 {
+        if w[0] == 102 && bytes_equal(w, "false") { return TokenKind::False; }
+        if w[0] == 109 && bytes_equal(w, "match") { return TokenKind::Match; }
+        if w[0] == 119 && bytes_equal(w, "while") { return TokenKind::While; }
+        if w[0] == 98 && bytes_equal(w, "break") { return TokenKind::Break; }
+    }
+    if w.len() == 6 {
+        if w[0] == 114 && bytes_equal(w, "return") { return TokenKind::Return; }
+        if w[0] == 115 && bytes_equal(w, "struct") { return TokenKind::Struct; }
+        if w[0] == 117 && bytes_equal(w, "unsafe") { return TokenKind::Unsafe; }
+    }
+    if w.len() == 8 {
+        if w[0] == 99 && bytes_equal(w, "continue") { return TokenKind::Continue; }
+    }
+    TokenKind::Identifier
+}
+
+fn lex_text(src: &[u8], start: usize) -> Token {
+    let mut at = start;
+    if at >= src.len() { return lex_token(TokenKind::Eof, src.len(), src.len()); }
+    at = at + 1;
+    let mut escaped = false;
+    let mut invalid = false;
+    while at < src.len() {
+        let c = src[at];
+        if c == 10 || c == 13 { break; }
+        at = at + 1;
+        if escaped {
+            if c != 34 && c != 92 && c != 110 && c != 114 && c != 116 && c != 48 {
+                invalid = true;
+            }
+            escaped = false;
+        } else {
+            if c == 92 { escaped = true; }
+            if c == 34 {
+                if invalid { return lex_token(TokenKind::BadEscape, start, at); }
+                return lex_token(TokenKind::Text, start, at);
+            }
+        }
+    }
+    lex_token(TokenKind::UnclosedText, start, at)
+}
+
+fn lex_symbol(c: u8) -> TokenKind {
+    match c {
+        40 => TokenKind::LParen, // (
+        41 => TokenKind::RParen, // )
+        123 => TokenKind::LBrace, // {
+        125 => TokenKind::RBrace, // }
+        91 => TokenKind::LBracket, // [
+        93 => TokenKind::RBracket, // ]
+        44 => TokenKind::Comma, // ,
+        58 => TokenKind::Colon, // :
+        59 => TokenKind::Semicolon, // ;
+        43 => TokenKind::Plus, // +
+        45 => TokenKind::Minus, // -
+        42 => TokenKind::Star, // *
+        47 => TokenKind::Slash, // /
+        37 => TokenKind::Percent, // %
+        33 => TokenKind::Bang, // !
+        61 => TokenKind::Equal, // =
+        60 => TokenKind::Less, // <
+        62 => TokenKind::Greater, // >
+        38 => TokenKind::Ampersand, // &
+        46 => TokenKind::Dot, // .
+        _ => TokenKind::Unexpected,
+    }
+}
+
+// Validate once before tokenizing a file. Even skipped comment bytes
+// must be well-formed UTF-8. An offset equal to the length means success.
+fn lex_valid_prefix(src: &[u8]) -> usize {
+    match utf8_validate(src) {
+        Utf8Result::Valid(_) => src.len(),
+        Utf8Result::Invalid(index) => index,
+    }
+}
+
+fn lex_next(src: &[u8], from: usize) -> Token {
+    let mut at = from;
+    let n = src.len();
+    while at < n {
+        let c = src[at];
+        if ascii_space(c) {
+            at = at + 1;
+            continue;
+        }
+        if c >= 128 {
+            let skip = utf8_space_width(src, at);
+            if skip == 0 { break; }
+            at = at + skip;
+            continue;
+        }
+        if c != 47 || n - at < 2 { break; }
+        if src[at + 1] == 47 {
+            at = bytes_find(src, at + 2, 10);
+            continue;
+        }
+        if src[at + 1] != 42 { break; }
+        let open = at;
+        at = at + 2;
+        let mut depth: usize = 1;
+        while at < n && depth > 0 {
+            if n - at >= 2 {
+                if src[at] == 47 && src[at + 1] == 42 {
+                    depth = depth + 1;
+                    at = at + 2;
+                    continue;
+                }
+                if src[at] == 42 && src[at + 1] == 47 {
+                    depth = depth - 1;
+                    at = at + 2;
+                    continue;
+                }
+            }
+            at = at + 1;
+        }
+        if depth > 0 { return lex_token(TokenKind::Unterminated, open, n); }
+    }
+
+    if at >= n { return lex_token(TokenKind::Eof, n, n); }
+    let start = at;
+    let c = src[start];
+    at = at + 1;
+    if c == 34 { return lex_text(src, start); }
+    if ascii_identifier_start(c) {
+        while at < n && ascii_identifier_continue(src[at]) { at = at + 1; }
+        return lex_token(lex_word(src[start..at]), start, at);
+    }
+    if ascii_digit(c) {
+        while at < n && (ascii_digit(src[at]) || src[at] == 95) { at = at + 1; }
+        return lex_token(TokenKind::Integer, start, at);
+    }
+    if c >= 128 {
+        let width = utf8_width(src, start);
+        if width == 0 { return lex_token(TokenKind::InvalidUtf8, start, at); }
+        return lex_token(TokenKind::Unexpected, start, start + width);
+    }
+    if at < n {
+        let next = src[at];
+        if c == 45 && next == 62 { return lex_token(TokenKind::Arrow, start, at + 1); }
+        if c == 61 && next == 62 { return lex_token(TokenKind::FatArrow, start, at + 1); }
+        if c == 58 && next == 58 { return lex_token(TokenKind::ColonColon, start, at + 1); }
+        if c == 46 && next == 46 { return lex_token(TokenKind::DotDot, start, at + 1); }
+        if c == 61 && next == 61 { return lex_token(TokenKind::EqualEqual, start, at + 1); }
+        if c == 33 && next == 61 { return lex_token(TokenKind::BangEqual, start, at + 1); }
+        if c == 60 && next == 61 { return lex_token(TokenKind::LessEqual, start, at + 1); }
+        if c == 62 && next == 61 { return lex_token(TokenKind::GreaterEqual, start, at + 1); }
+        if c == 38 && next == 38 { return lex_token(TokenKind::AndAnd, start, at + 1); }
+        if c == 124 && next == 124 { return lex_token(TokenKind::OrOr, start, at + 1); }
+    }
+    lex_token(lex_symbol(c), start, at)
+}
+
+struct LexStats { count: usize, errors: usize }
+
+// Single pass over a prevalidated file. Every non-EOF event advances by
+// at least one byte. The two counts are therefore bounded by src.len().
+fn lex_stats(src: &[u8]) -> LexStats {
+    let mut at: usize = 0;
+    let mut count: usize = 0;
+    let mut errors: usize = 0;
+    while at < src.len() {
+        let token = lex_next(src, at);
+        let status = match token.kind {
+            TokenKind::Eof => 0,
+            TokenKind::Unexpected => 2,
+            TokenKind::Unterminated => 2,
+            TokenKind::UnclosedText => 2,
+            TokenKind::BadEscape => 2,
+            TokenKind::InvalidUtf8 => 2,
+            _ => 1,
+        };
+        if status == 0 { break; }
+        if status == 2 { errors = errors + 1; }
+        at = token.end;
+        count = count + 1;
+    }
+    LexStats { count: count, errors: errors }
+}
+
+fn main() {}

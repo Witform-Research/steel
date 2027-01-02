@@ -52,6 +52,7 @@ pub enum TokenKind {
     OrOr,
     Ampersand,
     Dot,
+    Text,
     Eof,
 }
 
@@ -155,6 +156,39 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    fn text(&mut self, start: usize) -> Result<Token<'src>, Diagnostic> {
+        let mut escaped = false;
+        let mut invalid = false;
+        while let Some(ch) = self.peek_char() {
+            if matches!(ch, '\r' | '\n') {
+                break;
+            }
+            self.advance_char();
+            if escaped {
+                invalid |= !matches!(ch, '"' | '\\' | 'n' | 'r' | 't' | '0');
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                let token = self.token(TokenKind::Text, start);
+                return if invalid {
+                    Err(Diagnostic::error(
+                        "E0004",
+                        "unknown escape in text literal",
+                        token.span,
+                    ))
+                } else {
+                    Ok(token)
+                };
+            }
+        }
+        Err(Diagnostic::error(
+            "E0003",
+            "unterminated text literal",
+            self.token(TokenKind::Text, start).span,
+        ))
+    }
+
     fn lex_token(&mut self) -> Result<Token<'src>, Diagnostic> {
         if let Some(error) = self.skip_trivia() {
             return Err(error);
@@ -170,6 +204,9 @@ impl<'src> Lexer<'src> {
             });
         };
 
+        if character == '"' {
+            return self.text(start);
+        }
         if character.is_ascii_alphabetic() || character == '_' {
             while self
                 .peek_char()

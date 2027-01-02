@@ -5,7 +5,8 @@ use steel_ast::{
     MatchArm, Parameter, Pattern, PatternKind, Program, Statement, StatementKind, StructDef, Type,
     TypeKind, UnaryOperator,
 };
-use steel_lexer::{Lexer, Token, TokenKind};
+pub use steel_lexer::{Lexer, Token, TokenKind};
+mod core_imports;
 use steel_span::{Diagnostic, FileId, Interner, Span};
 
 /// Parses a source file. All lexical and syntax errors from the pass are returned together.
@@ -14,7 +15,9 @@ pub fn parse_source(
     file: FileId,
     interner: &mut Interner,
 ) -> Result<Program, Vec<Diagnostic>> {
-    Parser::new(source, file, interner).parse_program()
+    let mut parser = Parser::new(source, file, interner);
+    parser.expand_core()?;
+    parser.parse_program()
 }
 
 struct Parser<'src, 'interner> {
@@ -577,6 +580,40 @@ impl<'src, 'interner> Parser<'src, 'interner> {
     fn parse_prefix(&mut self, allow_struct: bool) -> Option<Expression> {
         let token = self.peek();
         match token.kind {
+            TokenKind::Text => {
+                self.advance();
+                let text = token.lexeme.strip_prefix('"')?.strip_suffix('"')?;
+                let mut bytes = Vec::new();
+                let mut iter = text.bytes();
+                while let Some(byte) = iter.next() {
+                    // The lexer has already validated the escape grammar.
+                    let value = if byte == b'\\' {
+                        match iter.next()? {
+                            b'n' => b'\n',
+                            b't' => b'\t',
+                            b'r' => b'\r',
+                            b'0' => 0,
+                            other => other,
+                        }
+                    } else {
+                        byte
+                    };
+                    // Stage 0 materializes one array element per byte.
+                    if bytes.len() == 1024 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E1008",
+                            "text literals are limited to 1024 decoded bytes",
+                            token.span,
+                        ));
+                        return None;
+                    }
+                    bytes.push(value);
+                }
+                Some(Expression {
+                    kind: ExpressionKind::Text(bytes),
+                    span: token.span,
+                })
+            }
             TokenKind::Integer => {
                 self.advance();
                 let digits: String = token

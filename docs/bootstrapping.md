@@ -2,17 +2,37 @@
 
 The compiler is intended to move from the Rust Stage 0 implementation to a self-hosted Stage 1 and then Stage 2. Stage 0 currently builds the core language subset through `steel-cli` and `steel-codegen`, including native and WASI output. The procedure below defines the future self-hosting workflow.
 
-## Starting with Stage 0
+## Running the first Stage 1 component
 
-The [identifier scanner](../crates/steel-cli/tests/fixtures/identifier.stl) implements the [lexer's ASCII identifier rule](../crates/steel-lexer/src/lib.rs) in Steel. Its input is a borrowed byte slice and an offset. Returning an offset avoids escaping a local borrow. The scanner reads no files and requires no capabilities. Run `cargo test -p steel-cli --test e2e structured_programs_run_on_both_targets` to build it for native and Wasm at two optimization levels. The test executes the results when the local linker and Node are available. The sample covers empty input, a non-ASCII byte, a digit at the start, and offsets at and beyond the end.
+[The lexer](../bootstrap/steel/lexer.stl) uses [Steel Core](core.md) to read its own UTF-8 source. The production frontend still runs the [Rust lexer](../crates/steel-lexer/src/lib.rs). The following commands build the host tools, check the lexer itself, list the tokens of one source file and run the differential tests. They require Node for Wasm execution.
 
-Suggested milestones before building the full compiler in Steel are listed below. Performance comparisons can continue independently.
+```sh
+cargo build --release -p steel-cli
+node scripts/bootstrap.mjs check
+node scripts/bootstrap.mjs lex examples/core.stl
+cargo test -p steel-cli --test bootstrap
+node --test scripts/bootstrap.test.mjs
+node scripts/bench-bootstrap.mjs
+```
 
-1. Start a pure core library with byte classification, checked cursor operations and ranges. Compare token kinds and byte spans with the Rust lexer on valid and malformed sources. Keep source loading in the host at first.
-2. Give the parser bounded storage for tokens, diagnostics and syntax nodes. Use indices into owned storage, return an error when capacity is exhausted and test malformed and deeply nested input.
-3. Define how to compose multiple source files and how a compiler process reads arguments and opens input and output files under explicit permissions. Keep file access outside the pure frontend.
-4. Port type checking, lowering and one target. Compare diagnostics and program behavior with Stage 0. Measure compilation time, peak memory and emitted code on these programs alongside the kernel benchmarks.
-5. Implement deterministic output and the compiler entry point, then run the stage comparisons below. Identical compiler binaries alone cannot establish source-level correctness.
+The [host](../scripts/bootstrap.mjs) compiles the trusted repository lexer once per invocation and supplies named files as data. Only the lexer is executed. With no filenames the input is the lexer source. Place `--stl path` immediately after the mode to select another trusted Stage 0 compiler. The two modes operate on regular files of up to 1 MiB each.
+
+- `lex` prints JSONL events with `file`, `kind`, `start` and `end`. Ranges are zero-based, half-open byte offsets. The last event is `Eof`. Token spellings remain in the input.
+- `check` scans the complete file inside Wasm, reports individual lexical errors if present and prints a summary with byte length, non-EOF event count and error count. Syntax and types remain the responsibility of `stl check`.
+- Exit status 0 means lexical success, 1 signals errors in the input and 2 signals a host, usage or compiler failure. The scanner resumes after unexpected characters (`E0001`), unterminated comments (`E0002`), unterminated text (`E0003`) and invalid escapes (`E0004`). Malformed UTF-8 is rejected before scanning, including inside comments. `InvalidUtf8` marks the first byte of the invalid sequence.
+
+### Host interface
+
+The Wasm module has no imports or requested capabilities. The host grows memory above the complete 1 MiB shadow stack and reserves a single reusable area for a slice descriptor, a result and the source bytes. The descriptor holds a little-endian 32-bit address and length. Aggregate results take a hidden destination pointer. `lex_next` returns a 12-byte `Token` containing a one-byte enum tag at offset 0 and two 32-bit offsets at 4 and 8. `lex_stats` returns two 32-bit counts. The JS mapping and the Steel enum must stay in declaration order. These details belong to the current wasm32 bootstrap interface.
+
+The host validates token offsets, progress and tags. Replacing a source invalidates active iterators. The normal WASI shadow stack guard still applies to exported functions. The manifest reports the bound from `main` and does not certify calls made directly to other exports. Use trusted compiler and lexer sources. The scanner does not grant a source file any execution privileges.
+
+### Remaining milestones
+
+1. Build a parser over the token cursor. Give syntax nodes and diagnostics bounded storage, use indices and test recovery on malformed and deeply nested input.
+2. Define how to compose multiple source files and how a compiler process reads arguments and opens input and output files under explicit permissions. Keep file access outside the pure frontend.
+3. Port type checking, lowering and one target. Compare diagnostics and program behavior with Stage 0. Measure compilation time, peak memory and emitted code on these programs alongside the kernel benchmarks.
+4. Implement deterministic output and the compiler entry point, then run the stage comparisons below. Identical compiler binaries alone cannot establish source-level correctness.
 
 ## Stages
 
@@ -71,9 +91,8 @@ if ($Hash2 -ne $Hash3) { throw "Stage 2 and Stage 3 differ: steady-state gate fa
 "Bootstrap determinism verified."
 ```
 
-The compiler source and required core library are still pending, so the driver cannot run yet.
+The lexer and initial Core modules are available. The complete compiler entry point and deterministic CLI option are still missing, so the PowerShell driver cannot run the self-hosting sequence yet.
 
 ## Current verification
 
-`cargo test --workspace` verifies the Stage 0 frontend, MIR, native object generation and WASI module generation. The end-to-end tests exercise native linking and Wasm execution when the corresponding tools are available. Stage 1 and Stage 2 remain pending.
-
+`cargo test --workspace` verifies the Stage 0 frontend, MIR, native object generation and WASI module generation. The end-to-end tests exercise native linking and Wasm execution when the corresponding tools are available. Full Stage 1 and Stage 2 compilers remain pending.

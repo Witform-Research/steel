@@ -1,0 +1,58 @@
+enum Utf8Result { Valid(usize), Invalid(usize) }
+
+fn utf8_tail(c: u8) -> bool { c >= 128 && c <= 191 }
+
+// Width of one Unicode scalar value, or zero on invalid input or EOF.
+// Check the remaining length before every lookahead. Reject overlong
+// encodings, surrogate code points and values above U+10FFFF.
+fn utf8_width(src: &[u8], at: usize) -> usize {
+    if at >= src.len() { return 0; }
+    let first = src[at];
+    if first < 128 { return 1; }
+    let left = src.len() - at;
+    if first < 194 || first > 244 || left < 2 { return 0; }
+    let second = src[at + 1];
+    if !utf8_tail(second) { return 0; }
+    if first < 224 { return 2; }
+    if left < 3 || !utf8_tail(src[at + 2]) { return 0; }
+    if first == 224 && second < 160 { return 0; }
+    if first == 237 && second >= 160 { return 0; }
+    if first < 240 { return 3; }
+    if left < 4 || !utf8_tail(src[at + 3]) { return 0; }
+    if first == 240 && second < 144 { return 0; }
+    if first == 244 && second > 143 { return 0; }
+    4
+}
+
+// Valid carries a scalar count. Invalid carries the first bad byte offset.
+fn utf8_validate(src: &[u8]) -> Utf8Result {
+    let mut at: usize = 0;
+    let mut count: usize = 0;
+    while at < src.len() {
+        // Keep ASCII on the straight-line path in source files.
+        let width: usize = if src[at] < 128 { 1 } else { utf8_width(src, at) };
+        if width == 0 { return Utf8Result::Invalid(at); }
+        at = at + width;
+        count = count + 1;
+    }
+    Utf8Result::Valid(count)
+}
+
+// Width of a Unicode White_Space character, zero otherwise.
+fn utf8_space_width(src: &[u8], at: usize) -> usize {
+    if at >= src.len() { return 0; }
+    let a = src[at];
+    if a == 32 || (a >= 9 && a <= 13) { return 1; }
+    if a < 194 || src.len() - at < 2 { return 0; }
+    let b = src[at + 1];
+    if a == 194 && (b == 133 || b == 160) { return 2; }
+    if src.len() - at < 3 { return 0; }
+    let c = src[at + 2];
+    if a == 225 && b == 154 && c == 128 { return 3; }
+    if a == 226 && b == 128 {
+        if (c >= 128 && c <= 138) || c == 168 || c == 169 || c == 175 { return 3; }
+    }
+    if a == 226 && b == 129 && c == 159 { return 3; }
+    if a == 227 && b == 128 && c == 128 { return 3; }
+    0
+}
